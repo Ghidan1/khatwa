@@ -1,0 +1,66 @@
+name: Build Khatwa APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: 12266719
+          packages: platform-tools platforms;android-34 platforms;android-35 build-tools;34.0.0
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.9
+      - name: Test and build debug APK
+        run: gradle testDebugUnitTest assembleDebug --stacktrace
+      - name: Verify APK
+        run: |
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          ls -lh "$APK"
+          AAPT="$ANDROID_HOME/build-tools/34.0.0/aapt2"
+          "$AAPT" dump badging "$APK" | grep -E "^(package|application|launchable-activity)"
+          "$AAPT" dump permissions "$APK" || true
+          if "$AAPT" dump permissions "$APK" | grep -q "android.permission.INTERNET"; then echo "INTERNET permission found - FAIL"; exit 1; fi
+          "$ANDROID_HOME/build-tools/34.0.0/zipalign" -c -v 4 "$APK" | tail -2
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$APK" | head -5
+          sha256sum "$APK"
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: khatwa-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - name: Publish release v1.0.0
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: Khatwa v1.0.0 — خطوة
+          body: |
+            خطوة v1.0.0 — مهام وأهداف لوكال 100%، من غير إنترنت ولا حسابات:
+
+            - إدخال صوتي عربي: «فكرني بكرة 9 أكلم المدير» وتتفهم لوحدها.
+            - مهام بتكرار (يومي/أيام معينة/كل عدد أيام) وإيقاف مؤقت وعداد تأجيل.
+            - تنبيه ذكي بأزرار: تم، أجّل ساعة، أجّل لبكرة — ويرجع يشتغل بعد إعادة تشغيل الموبايل.
+            - ربط بوقت صلاة الفجر/المغرب بحساب محلي تقريبي للجيزة.
+            - أهداف بخطوات أسبوعية ونسبة تقدم وخطوة جاية واضحة.
+            - مراجعة أسبوعية وسلسلة التزام ووضع تركيز.
+            - نسخ احتياطي JSON تصدير/مشاركة/استيراد، وودجت لمهام النهاردة.
+            - عربي وإنجليزي، وضع ليلي ونهاري.
+
+            حدود بصراحة: وقت الصلاة تقريبي في حدود دقائق. اختيار المكان (بيت/شغل) محفوظ وبيظهر مع المهمة، لكن التنبيه التلقائي عند الوصول جاي في تحديث — التنبيه دلوقتي بالوقت بس. على ColorOS فعّل التشغيل التلقائي وخلي البطارية بدون قيود لخطوة عشان التنبيهات توصل.
+          files: |
+            app/build/outputs/apk/debug/app-debug.apk
+          fail_on_unmatched_files: true

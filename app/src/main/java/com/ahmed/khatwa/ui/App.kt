@@ -1,0 +1,684 @@
+package com.ahmed.khatwa.ui
+
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import android.speech.RecognizerIntent
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.ahmed.khatwa.KhatwaWidget
+import com.ahmed.khatwa.core.*
+import com.ahmed.khatwa.data.*
+import com.ahmed.khatwa.notify.Notify
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
+import java.io.File
+import java.time.*
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+val Green = Color(0xFF146E55)
+val GreenLight = Color(0xFFEBF8F0)
+
+class KhatwaViewModel : ViewModel() {
+    private lateinit var dao: KhatwaDao
+    private lateinit var appCtx: android.content.Context
+    val tasks = MutableStateFlow<List<TaskItem>>(emptyList())
+    val goals = MutableStateFlow<List<GoalItem>>(emptyList())
+    val steps = MutableStateFlow<List<StepItem>>(emptyList())
+
+    fun init(ctx: android.content.Context) {
+        if (::dao.isInitialized) return
+        appCtx = ctx.applicationContext
+        dao = KhatwaDb.get(ctx).dao()
+        viewModelScope.launch { dao.tasksFlow().collect { tasks.value = it.map { e -> e.toItem() } } }
+        viewModelScope.launch { dao.goalsFlow().collect { goals.value = it.map { e -> e.toItem() } } }
+        viewModelScope.launch { dao.stepsFlow().collect { steps.value = it.map { e -> e.toItem() } } }
+        viewModelScope.launch { seedIfFirst() }
+    }
+
+    private suspend fun seedIfFirst() {
+        val prefs = Prefs(appCtx)
+        if (prefs.seeded) return
+        prefs.seeded = true
+        val samples = listOf(
+            "شهادة الآيلتس" to listOf("مفردات أساسية", "قواعد", "محادثة 20 دقيقة", "اختبار تجريبي"),
+            "اللياقة والجري" to listOf("مشي يومي", "جري 3 كم", "سباق 5 كم"),
+            "مشروع جانبي" to listOf("الفكرة", "أول نسخة", "أول مستخدم")
+        )
+        samples.forEach { (title, stepTitles) ->
+            val gid = dao.upsertGoal(GoalEntity(title = title, createdAt = System.currentTimeMillis()))
+            stepTitles.forEachIndexed { i, s -> dao.upsertStep(StepEntity(goalId = gid, title = s, done = false, doneAt = null, sortOrder = i)) }
+        }
+    }
+
+    fun saveTask(task: TaskItem) = viewModelScope.launch {
+        val id = dao.upsertTask(TaskEntity.of(task))
+        Notify.schedule(appCtx, task.copy(id = if (task.id == 0L) id else task.id))
+        KhatwaWidget.refresh(appCtx)
+    }
+    fun deleteTask(task: TaskItem) = viewModelScope.launch {
+        Notify.cancel(appCtx, task.id); dao.deleteTask(task.id); KhatwaWidget.refresh(appCtx)
+    }
+    fun toggleTask(task: TaskItem) {
+        val now = System.currentTimeMillis()
+        if (!task.done) {
+            val next = nextOccurrence(task, now)
+            if (next != null && task.prayerAnchor == PrayerAnchor.NONE)
+                saveTask(task.copy(dueAt = next, done = false, doneAt = now))
+            else saveTask(task.copy(done = true, doneAt = now))
+        } else saveTask(task.copy(done = false, doneAt = null))
+    }
+    fun snoozeTomorrow(task: TaskItem) = saveTask(snoozeToTomorrow(task.copy(prayerAnchor = PrayerAnchor.NONE)))
+
+    fun addGoal(title: String) = viewModelScope.launch {
+        dao.upsertGoal(GoalEntity(title = title, createdAt = System.currentTimeMillis()))
+    }
+    fun deleteGoal(goal: GoalItem) = viewModelScope.launch {
+        dao.deleteStepsOfGoal(goal.id); dao.deleteGoal(goal.id)
+    }
+    fun addStep(goalId: Long, title: String) = viewModelScope.launch {
+        val order = steps.value.count { it.goalId == goalId }
+        dao.upsertStep(StepEntity(goalId = goalId, title = title, done = false, doneAt = null, sortOrder = order))
+    }
+    fun toggleStep(step: StepItem) = viewModelScope.launch {
+        dao.upsertStep(StepEntity(step.id, step.goalId, step.title, !step.done,
+            if (!step.done) System.currentTimeMillis() else null, step.sortOrder))
+    }
+    fun deleteStep(step: StepItem) = viewModelScope.launch { dao.deleteStep(step.id) }
+
+    fun stepToTask(step: StepItem, goalTitle: String) {
+        val due = LocalDateTime.of(LocalDate.now(), LocalTime.of(9, 0))
+            .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        saveTask(TaskItem(title = step.title, dueAt = due, goalId = step.goalId))
+    }
+
+    suspend fun exportText(): String = exportJson(
+        dao.allTasks().map { it.toItem() }, dao.allGoals().map { it.toItem() }, dao.allSteps().map { it.toItem() })
+
+    fun importBackup(backup: Backup, done: () -> Unit) = viewModelScope.launch {
+        dao.clearTasks(); dao.clearGoals(); dao.clearSteps()
+        backup.goals.forEach { dao.upsertGoal(GoalEntity(it.id, it.title, it.createdAt)) }
+        backup.steps.forEach { dao.upsertStep(StepEntity(it.id, it.goalId, it.title, it.done, it.doneAt, it.sortOrder)) }
+        backup.tasks.forEach { dao.upsertTask(TaskEntity.of(it)) }
+        Notify.rescheduleAll(appCtx); KhatwaWidget.refresh(appCtx); done()
+    }
+}
+
+data class L(val ar: Boolean) {
+    fun t(a: String, e: String) = if (ar) a else e
+}
+
+@Composable
+fun KhatwaApp(vm: KhatwaViewModel = viewModel()) {
+    val ctx = LocalContext.current
+    LaunchedEffect(Unit) { vm.init(ctx) }
+    val prefs = remember { Prefs(ctx) }
+    var lang by remember { mutableStateOf(prefs.lang) }
+    var dark by remember { mutableStateOf(prefs.dark) }
+    val l = L(lang == "ar")
+    val scheme = if (dark) darkColorScheme(primary = Color(0xFF4CC79A), background = Color(0xFF101613), surface = Color(0xFF1A211D))
+        else lightColorScheme(primary = Green, background = Color(0xFFEEF2EE), surface = Color.White)
+    CompositionLocalProvider(LocalLayoutDirection provides if (l.ar) LayoutDirection.Rtl else LayoutDirection.Ltr) {
+        MaterialTheme(colorScheme = scheme) {
+            var tab by remember { mutableIntStateOf(0) }
+            val tasks by vm.tasks.collectAsState()
+            val goals by vm.goals.collectAsState()
+            val steps by vm.steps.collectAsState()
+            Scaffold(
+                bottomBar = {
+                    NavigationBar {
+                        listOf(l.t("النهاردة", "Today"), l.t("الأهداف", "Goals"), l.t("المراجعة", "Review"), l.t("الإعدادات", "Settings"))
+                            .forEachIndexed { i, label ->
+                                NavigationBarItem(selected = tab == i, onClick = { tab = i },
+                                    icon = { Text(listOf("☀", "◎", "▦", "⚙")[i]) }, label = { Text(label) })
+                            }
+                    }
+                }
+            ) { pad ->
+                Column(Modifier.padding(pad).fillMaxSize()) {
+                    Row(Modifier.fillMaxWidth().background(Green).padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(l.t("خطوة", "Khatwa"), color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.width(10.dp))
+                        Text(l.t("مهام وأهداف، خطوة بخطوة", "Tasks and goals, step by step"), color = Color(0xFFCDEBDC), fontSize = 14.sp)
+                    }
+                    when (tab) {
+                        0 -> TodayTab(vm, tasks, goals, l)
+                        1 -> GoalsTab(vm, goals, steps, l)
+                        2 -> ReviewTab(vm, tasks, steps, prefs, l)
+                        else -> SettingsTab(vm, prefs, l,
+                            onLang = { lang = it; prefs.lang = it },
+                            onDark = { dark = it; prefs.dark = it })
+                    }
+                }
+            }
+        }
+    }
+}
+
+fun fmtDue(millis: Long?, l: L): String {
+    if (millis == null) return l.t("النهاردة", "Today")
+    val dt = Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()).toLocalDateTime()
+    val today = LocalDate.now()
+    val day = when (dt.toLocalDate()) {
+        today -> l.t("النهاردة", "Today")
+        today.plusDays(1) -> l.t("بكرة", "Tomorrow")
+        else -> dt.format(DateTimeFormatter.ofPattern("d MMM", if (l.ar) Locale("ar") else Locale.ENGLISH))
+    }
+    return "$day ${dt.format(DateTimeFormatter.ofPattern("h:mm a", if (l.ar) Locale("ar") else Locale.ENGLISH))}"
+}
+
+@Composable
+fun TodayTab(vm: KhatwaViewModel, tasks: List<TaskItem>, goals: List<GoalItem>, l: L) {
+    val ctx = LocalContext.current
+    var showAdd by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf<TaskItem?>(null) }
+    var quick by remember { mutableStateOf("") }
+    val zone = ZoneId.systemDefault()
+    val endToday = LocalDate.now().plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+    val todayTasks = tasks.filter { !it.done && (it.dueAt == null || it.dueAt < endToday || it.prayerAnchor != PrayerAnchor.NONE) }
+    val upcoming = tasks.filter { !it.done && it.dueAt != null && it.dueAt >= endToday && it.prayerAnchor == PrayerAnchor.NONE }
+    val doneToday = tasks.filter { it.done && (it.doneAt ?: 0) >= LocalDate.now().atStartOfDay(zone).toInstant().toEpochMilli() }
+
+    val voiceLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        if (res.resultCode == Activity.RESULT_OK) {
+            val spoken = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+            if (!spoken.isNullOrBlank()) {
+                val parsed = parseSpokenTask(spoken)
+                vm.saveTask(TaskItem(title = parsed.title, dueAt = parsed.dueAt))
+                Toast.makeText(ctx, l.t("اتسجلت: ", "Added: ") + parsed.title, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+    fun startVoice() {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (l.ar) "ar-EG" else "en-US")
+            putExtra(RecognizerIntent.EXTRA_PROMPT, l.t("قول المهمة… مثال: فكرني بكرة 9 أكلم المدير", "Say the task… e.g. tomorrow 9 call manager"))
+        }
+        try { voiceLauncher.launch(intent) } catch (e: Exception) {
+            Toast.makeText(ctx, l.t("التعرف على الصوت مش متاح على الجهاز ده، اكتبها يدوي", "Speech recognition unavailable, type it instead"), Toast.LENGTH_LONG).show()
+        }
+    }
+
+    LazyColumn(Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = GreenLight), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Button(onClick = { startVoice() }, colors = ButtonDefaults.buttonColors(containerColor = Green)) {
+                        Text(l.t("🎙  قول المهمة بصوتك", "🎙  Say the task"), fontSize = 17.sp)
+                    }
+                    Text(l.t("«فكرني بكرة 9 أكلم المدير» — هتفهم الميعاد لوحدها",
+                        "\"tomorrow 9 call manager\" — time parsed automatically"), fontSize = 13.sp)
+                }
+            }
+        }
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(quick, { quick = it }, Modifier.weight(1f),
+                    label = { Text(l.t("مهمة سريعة…", "Quick task…")) }, singleLine = true)
+                Spacer(Modifier.width(8.dp))
+                Button(onClick = {
+                    if (quick.isNotBlank()) {
+                        val parsed = parseSpokenTask(quick)
+                        vm.saveTask(TaskItem(title = parsed.title, dueAt = parsed.dueAt)); quick = ""
+                    }
+                }) { Text(l.t("ضيف", "Add")) }
+                Spacer(Modifier.width(8.dp))
+                OutlinedButton(onClick = { editing = null; showAdd = true }) { Text(l.t("تفاصيل", "Details")) }
+            }
+        }
+        item { Text(l.t("مهام النهاردة (${todayTasks.size})", "Today (${todayTasks.size})"), fontWeight = FontWeight.Bold, fontSize = 18.sp) }
+        if (todayTasks.isEmpty()) item { Text(l.t("مفيش مهام متبقية النهاردة ✓", "Nothing left today ✓")) }
+        items(todayTasks, key = { it.id }) { task ->
+            TaskRow(task, goals, l, onToggle = { vm.toggleTask(task) }, onDelete = { vm.deleteTask(task) },
+                onSnooze = { vm.snoozeTomorrow(task) }, onEdit = { editing = task; showAdd = true })
+        }
+        if (upcoming.isNotEmpty()) {
+            item { Text(l.t("جاية بعد كده", "Upcoming"), fontWeight = FontWeight.Bold, fontSize = 18.sp) }
+            items(upcoming, key = { it.id }) { task ->
+                TaskRow(task, goals, l, onToggle = { vm.toggleTask(task) }, onDelete = { vm.deleteTask(task) },
+                    onSnooze = { vm.snoozeTomorrow(task) }, onEdit = { editing = task; showAdd = true })
+            }
+        }
+        if (doneToday.isNotEmpty()) {
+            item { Text(l.t("خلصت النهاردة (${doneToday.size})", "Done today (${doneToday.size})"), fontWeight = FontWeight.Bold, fontSize = 18.sp) }
+            items(doneToday, key = { it.id }) { task ->
+                TaskRow(task, goals, l, onToggle = { vm.toggleTask(task) }, onDelete = { vm.deleteTask(task) },
+                    onSnooze = { }, onEdit = { editing = task; showAdd = true })
+            }
+        }
+    }
+    if (showAdd) TaskDialog(editing, goals, l, onDismiss = { showAdd = false }) { vm.saveTask(it); showAdd = false }
+}
+
+@Composable
+fun TaskRow(task: TaskItem, goals: List<GoalItem>, l: L, onToggle: () -> Unit, onDelete: () -> Unit, onSnooze: () -> Unit, onEdit: () -> Unit) {
+    Card(Modifier.fillMaxWidth().clickable { onEdit() }) {
+        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(checked = task.done, onCheckedChange = { onToggle() })
+            Column(Modifier.weight(1f)) {
+                Text(task.title, fontWeight = FontWeight.Bold,
+                    color = if (task.done) Color.Gray else MaterialTheme.colorScheme.onSurface)
+                val bits = mutableListOf<String>()
+                bits += when (task.prayerAnchor) {
+                    PrayerAnchor.FAJR -> l.t("بعد الفجر (تقريبي)", "At Fajr (approx.)")
+                    PrayerAnchor.MAGHRIB -> l.t("عند المغرب (تقريبي)", "At Maghrib (approx.)")
+                    PrayerAnchor.NONE -> fmtDue(task.dueAt, l)
+                }
+                if (task.priority == Priority.HIGH) bits += l.t("أولوية عالية", "High priority")
+                if (task.repeat != RepeatType.NONE) bits += l.t("متكررة", "Repeating") + if (task.paused) l.t(" (موقوفة)", " (paused)") else ""
+                if (task.snoozeCount > 0) bits += l.t("اتأجلت ${task.snoozeCount} مرة", "Snoozed ${task.snoozeCount}x")
+                when (task.placeTag) {
+                    PlaceTag.HOME -> bits += l.t("عند الوصول للبيت", "On arriving home")
+                    PlaceTag.WORK -> bits += l.t("عند الوصول للشغل", "On arriving at work")
+                    PlaceTag.NONE -> {}
+                }
+                goals.firstOrNull { it.id == task.goalId }?.let { bits += it.title }
+                Text(bits.joinToString(" • "), fontSize = 13.sp, color = Color.Gray)
+            }
+            if (!task.done) TextButton(onClick = onSnooze) { Text(l.t("بكرة", "Tmrw")) }
+            TextButton(onClick = onDelete) { Text("🗑") }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun TaskDialog(existing: TaskItem?, goals: List<GoalItem>, l: L, onDismiss: () -> Unit, onSave: (TaskItem) -> Unit) {
+    var title by remember { mutableStateOf(existing?.title ?: "") }
+    var dayOffset by remember { mutableIntStateOf(0) }
+    var timeText by remember {
+        mutableStateOf(existing?.dueAt?.let {
+            Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalTime()
+                .format(DateTimeFormatter.ofPattern("HH:mm"))
+        } ?: "09:00")
+    }
+    var priority by remember { mutableStateOf(existing?.priority ?: Priority.NORMAL) }
+    var repeat by remember { mutableStateOf(existing?.repeat ?: RepeatType.NONE) }
+    var everyDays by remember { mutableStateOf((existing?.repeatEveryDays ?: 2).toString()) }
+    var daysMask by remember { mutableIntStateOf(existing?.repeatDaysMask ?: 0) }
+    var paused by remember { mutableStateOf(existing?.paused ?: false) }
+    var prayer by remember { mutableStateOf(existing?.prayerAnchor ?: PrayerAnchor.NONE) }
+    var place by remember { mutableStateOf(existing?.placeTag ?: PlaceTag.NONE) }
+    var goalId by remember { mutableStateOf(existing?.goalId) }
+
+    AlertDialog(onDismissRequest = onDismiss,
+        title = { Text(if (existing == null) l.t("مهمة جديدة", "New task") else l.t("تعديل المهمة", "Edit task")) },
+        text = {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                item { OutlinedTextField(title, { title = it }, label = { Text(l.t("المهمة", "Task")) }, modifier = Modifier.fillMaxWidth()) }
+                item {
+                    Text(l.t("اليوم والوقت", "Day and time"), fontWeight = FontWeight.Bold)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(0 to l.t("النهاردة", "Today"), 1 to l.t("بكرة", "Tomorrow"), 2 to l.t("بعد بكرة", "In 2 days")).forEach { (off, label) ->
+                            FilterChip(dayOffset == off, { dayOffset = off }, label = { Text(label) })
+                        }
+                    }
+                    OutlinedTextField(timeText, { timeText = it }, label = { Text(l.t("الوقت HH:mm", "Time HH:mm")) }, singleLine = true)
+                }
+                item {
+                    Text(l.t("الأولوية", "Priority"), fontWeight = FontWeight.Bold)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Priority.entries.forEach { p ->
+                            FilterChip(priority == p, { priority = p }, label = {
+                                Text(when (p) { Priority.LOW -> l.t("منخفضة", "Low"); Priority.NORMAL -> l.t("عادية", "Normal"); Priority.HIGH -> l.t("عالية", "High") })
+                            })
+                        }
+                    }
+                }
+                item {
+                    Text(l.t("التكرار", "Repeat"), fontWeight = FontWeight.Bold)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        RepeatType.entries.forEach { r ->
+                            FilterChip(repeat == r, { repeat = r }, label = {
+                                Text(when (r) {
+                                    RepeatType.NONE -> l.t("مرة واحدة", "Once"); RepeatType.DAILY -> l.t("يومي", "Daily")
+                                    RepeatType.WEEKDAYS -> l.t("أيام معينة", "Weekdays"); RepeatType.EVERY_N_DAYS -> l.t("كل عدد أيام", "Every N days")
+                                })
+                            })
+                        }
+                    }
+                    if (repeat == RepeatType.WEEKDAYS) {
+                        val names = if (l.ar) listOf("اتنين", "تلات", "أربع", "خميس", "جمعة", "سبت", "حد")
+                            else listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            names.forEachIndexed { i, n ->
+                                FilterChip((daysMask shr i) and 1 == 1, { daysMask = daysMask xor (1 shl i) }, label = { Text(n) })
+                            }
+                        }
+                    }
+                    if (repeat == RepeatType.EVERY_N_DAYS)
+                        OutlinedTextField(everyDays, { everyDays = it.filter { c -> c.isDigit() } },
+                            label = { Text(l.t("كل كام يوم؟", "Every how many days?")) }, singleLine = true)
+                    if (repeat != RepeatType.NONE)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Switch(paused, { paused = it }); Spacer(Modifier.width(8.dp))
+                            Text(l.t("إيقاف مؤقت للتكرار", "Pause repeating"))
+                        }
+                }
+                item {
+                    Text(l.t("ربط بوقت صلاة (تقريبي)", "Anchor to prayer (approx.)"), fontWeight = FontWeight.Bold)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        PrayerAnchor.entries.forEach { p ->
+                            FilterChip(prayer == p, { prayer = p }, label = {
+                                Text(when (p) { PrayerAnchor.NONE -> l.t("بدون", "None"); PrayerAnchor.FAJR -> l.t("الفجر", "Fajr"); PrayerAnchor.MAGHRIB -> l.t("المغرب", "Maghrib") })
+                            })
+                        }
+                    }
+                    Text(l.t("وقت الصلاة محسوب محليًا للجيزة وتقريبي في حدود دقائق.",
+                        "Prayer time computed locally for Giza, approximate within minutes."), fontSize = 12.sp, color = Color.Gray)
+                }
+                item {
+                    Text(l.t("المكان", "Place"), fontWeight = FontWeight.Bold)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        PlaceTag.entries.forEach { p ->
+                            FilterChip(place == p, { place = p }, label = {
+                                Text(when (p) { PlaceTag.NONE -> l.t("بدون", "None"); PlaceTag.HOME -> l.t("البيت", "Home"); PlaceTag.WORK -> l.t("الشغل", "Work") })
+                            })
+                        }
+                    }
+                    if (place != PlaceTag.NONE)
+                        Text(l.t("ملحوظة صادقة: اختيار المكان محفوظ وبيظهر مع المهمة، لكن التنبيه التلقائي عند الوصول لسه جاي في تحديث — دلوقتي التنبيه بالوقت بس.",
+                            "Honest note: place is saved and shown, but automatic arrival alerts come in an update — for now reminders are time-based."),
+                            fontSize = 12.sp, color = Color(0xFFB45A1B))
+                }
+                if (goals.isNotEmpty()) item {
+                    Text(l.t("ربط بهدف", "Link to goal"), fontWeight = FontWeight.Bold)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(goalId == null, { goalId = null }, label = { Text(l.t("بدون", "None")) })
+                        goals.forEach { g -> FilterChip(goalId == g.id, { goalId = g.id }, label = { Text(g.title) }) }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                if (title.isBlank()) return@Button
+                val time = runCatching { LocalTime.parse(timeText.trim()) }.getOrDefault(LocalTime.of(9, 0))
+                val due = LocalDateTime.of(LocalDate.now().plusDays(dayOffset.toLong()), time)
+                    .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+                onSave((existing ?: TaskItem(title = title.trim())).copy(
+                    title = title.trim(), dueAt = due, priority = priority, goalId = goalId,
+                    repeat = repeat, repeatDaysMask = daysMask,
+                    repeatEveryDays = everyDays.toIntOrNull()?.coerceAtLeast(1) ?: 1,
+                    paused = paused, prayerAnchor = prayer, placeTag = place, done = false))
+            }) { Text(l.t("حفظ", "Save")) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(l.t("إلغاء", "Cancel")) } })
+}
+
+@Composable
+fun GoalsTab(vm: KhatwaViewModel, goals: List<GoalItem>, steps: List<StepItem>, l: L) {
+    var newGoal by remember { mutableStateOf("") }
+    val ctx = LocalContext.current
+    LazyColumn(Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(newGoal, { newGoal = it }, Modifier.weight(1f),
+                    label = { Text(l.t("هدف جديد…", "New goal…")) }, singleLine = true)
+                Spacer(Modifier.width(8.dp))
+                Button(onClick = { if (newGoal.isNotBlank()) { vm.addGoal(newGoal.trim()); newGoal = "" } }) {
+                    Text(l.t("ضيف هدف", "Add goal"))
+                }
+            }
+        }
+        if (goals.isEmpty()) item { Text(l.t("لسه مفيش أهداف — ضيف أول هدف فوق.", "No goals yet — add your first above.")) }
+        items(goals, key = { it.id }) { goal ->
+            val gSteps = steps.filter { it.goalId == goal.id }
+            val progress = goalProgress(gSteps)
+            val next = gSteps.firstOrNull { !it.done }
+            var newStep by remember(goal.id) { mutableStateOf("") }
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(goal.title, fontWeight = FontWeight.Bold, fontSize = 18.sp, modifier = Modifier.weight(1f))
+                        Text("$progress%", color = Green, fontWeight = FontWeight.Bold)
+                        TextButton(onClick = { vm.deleteGoal(goal) }) { Text("🗑") }
+                    }
+                    LinearProgressIndicator(progress = { progress / 100f }, Modifier.fillMaxWidth(), color = Green)
+                    if (next != null) Text(l.t("الخطوة الجاية: ", "Next step: ") + next.title, color = Green, fontWeight = FontWeight.Bold)
+                    else if (gSteps.isNotEmpty()) Text(l.t("الهدف خلص ✓", "Goal complete ✓"), color = Green, fontWeight = FontWeight.Bold)
+                    gSteps.forEach { step ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(step.done, { vm.toggleStep(step) })
+                            Text(step.title, Modifier.weight(1f), color = if (step.done) Color.Gray else MaterialTheme.colorScheme.onSurface)
+                            if (!step.done) TextButton(onClick = {
+                                vm.stepToTask(step, goal.title)
+                                Toast.makeText(ctx, l.t("بقت مهمة النهاردة", "Added as today's task"), Toast.LENGTH_SHORT).show()
+                            }) { Text(l.t("مهمة اليوم", "To today")) }
+                            TextButton(onClick = { vm.deleteStep(step) }) { Text("✕") }
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(newStep, { newStep = it }, Modifier.weight(1f),
+                            label = { Text(l.t("خطوة أسبوعية…", "Weekly step…")) }, singleLine = true)
+                        Spacer(Modifier.width(8.dp))
+                        OutlinedButton(onClick = {
+                            if (newStep.isNotBlank()) { vm.addStep(goal.id, newStep.trim()); newStep = "" }
+                        }) { Text(l.t("ضيف", "Add")) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ReviewTab(vm: KhatwaViewModel, tasks: List<TaskItem>, steps: List<StepItem>, prefs: Prefs, l: L) {
+    val ctx = LocalContext.current
+    val review = remember(tasks) { weekReview(tasks) }
+    val completions = remember(tasks, steps) {
+        tasks.mapNotNull { it.doneAt } + steps.mapNotNull { it.doneAt }
+    }
+    val streak = remember(completions) { streakDays(completions, LocalDate.now()) }
+    var focusTitle by remember { mutableStateOf(prefs.focusTaskTitle) }
+    var remaining by remember { mutableLongStateOf(0L) }
+    var running by remember { mutableStateOf(prefs.focusEndAt > System.currentTimeMillis()) }
+    LaunchedEffect(running) {
+        while (running) {
+            remaining = (prefs.focusEndAt - System.currentTimeMillis()).coerceAtLeast(0)
+            if (remaining == 0L) { running = false; break }
+            delay(1000)
+        }
+    }
+    LazyColumn(Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = GreenLight), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(l.t("خلصت ${review.done} من ${review.total} مهمة", "Finished ${review.done} of ${review.total} tasks"),
+                        fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Green)
+                    Text(l.t("${review.percent}% من أسبوعك", "${review.percent}% of your week"), fontSize = 16.sp)
+                    Text(l.t("سلسلة التزام: $streak يوم 🔥", "Streak: $streak days 🔥"), fontSize = 15.sp)
+                }
+            }
+        }
+        review.mostSnoozed?.let { t ->
+            item {
+                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF4E0)), modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(14.dp)) {
+                        Text(l.t("⚠ بيتأجل كتير:", "⚠ Keeps getting snoozed:"), color = Color(0xFFB45A1B), fontWeight = FontWeight.Bold)
+                        Text(l.t("«${t.title}» اتأجلت ${t.snoozeCount} مرة", "\"${t.title}\" snoozed ${t.snoozeCount} times"))
+                        Text(l.t("اقتراح: صغّرها — خليها 10 دقايق بس، أو قسمها خطوتين.",
+                            "Suggestion: shrink it — make it 10 minutes, or split it in two."), color = Color.Gray)
+                    }
+                }
+            }
+        }
+        item {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(l.t("وضع التركيز", "Focus mode"), fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                    OutlinedTextField(focusTitle, { focusTitle = it }, Modifier.fillMaxWidth(),
+                        label = { Text(l.t("المهمة الحالية", "Current task")) }, singleLine = true)
+                    if (running) {
+                        val mm = remaining / 60000; val ss = (remaining / 1000) % 60
+                        Text(String.format(Locale.US, "%02d:%02d", mm, ss), fontSize = 42.sp, fontWeight = FontWeight.Bold, color = Green)
+                        OutlinedButton(onClick = { prefs.focusEndAt = 0; running = false }) { Text(l.t("وقف", "Stop")) }
+                    } else {
+                        Button(onClick = {
+                            prefs.focusTaskTitle = focusTitle
+                            prefs.focusEndAt = System.currentTimeMillis() + prefs.focusMinutes * 60_000L
+                            Notify.scheduleFocusEnd(ctx, prefs.focusEndAt)
+                            running = true
+                        }, colors = ButtonDefaults.buttonColors(containerColor = Green)) {
+                            Text(l.t("ابدأ ${prefs.focusMinutes} دقيقة تركيز", "Start ${prefs.focusMinutes} min focus"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SettingsTab(vm: KhatwaViewModel, prefs: Prefs, l: L, onLang: (String) -> Unit, onDark: (Boolean) -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var lead by remember { mutableStateOf(prefs.leadMinutes.toString()) }
+    var lat by remember { mutableStateOf(prefs.lat.toString()) }
+    var lon by remember { mutableStateOf(prefs.lon.toString()) }
+    var focusMin by remember { mutableStateOf(prefs.focusMinutes.toString()) }
+    var pendingImport by remember { mutableStateOf<Backup?>(null) }
+
+    val createDoc = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri: Uri? ->
+        if (uri != null) scope.launch {
+            runCatching { ctx.contentResolver.openOutputStream(uri)?.use { it.write(vm.exportText().toByteArray()) } }
+            Toast.makeText(ctx, l.t("اتحفظت النسخة الاحتياطية", "Backup saved"), Toast.LENGTH_SHORT).show()
+        }
+    }
+    val openDoc = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) scope.launch {
+            val text = runCatching { ctx.contentResolver.openInputStream(uri)?.bufferedReader()?.readText() }.getOrNull()
+            val backup = text?.let { runCatching { importJson(it) }.getOrNull() }
+            if (backup == null) Toast.makeText(ctx,
+                l.t("الملف ده مش نسخة خطوة صالحة، مفيش حاجة اتغيرت", "Not a valid Khatwa backup, nothing changed"), Toast.LENGTH_LONG).show()
+            else pendingImport = backup
+        }
+    }
+
+    LazyColumn(Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        item {
+            Text(l.t("اللغة والمظهر", "Language and theme"), fontWeight = FontWeight.Bold, fontSize = 17.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(l.ar, { onLang("ar") }, label = { Text("العربية") })
+                FilterChip(!l.ar, { onLang("en") }, label = { Text("English") })
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Switch(prefs.dark, { onDark(it) }); Spacer(Modifier.width(8.dp))
+                Text(l.t("وضع ليلي", "Dark mode"))
+            }
+        }
+        item {
+            Text(l.t("التنبيهات", "Reminders"), fontWeight = FontWeight.Bold, fontSize = 17.sp)
+            OutlinedTextField(lead, { lead = it.filter { c -> c.isDigit() }; prefs.leadMinutes = lead.toIntOrNull() ?: 15 },
+                label = { Text(l.t("تنبيه قبل الميعاد بكام دقيقة؟", "Remind how many minutes before?")) }, singleLine = true)
+            OutlinedTextField(focusMin, { focusMin = it.filter { c -> c.isDigit() }; prefs.focusMinutes = focusMin.toIntOrNull()?.coerceAtLeast(1) ?: 25 },
+                label = { Text(l.t("مدة التركيز بالدقائق", "Focus minutes")) }, singleLine = true)
+        }
+        item {
+            Text(l.t("إحداثيات وقت الصلاة (الجيزة افتراضيًا، تقريبي)", "Prayer coordinates (Giza default, approx.)"),
+                fontWeight = FontWeight.Bold, fontSize = 17.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(lat, { lat = it; it.toDoubleOrNull()?.let { v -> prefs.lat = v } },
+                    Modifier.weight(1f), label = { Text(l.t("خط العرض", "Latitude")) }, singleLine = true)
+                OutlinedTextField(lon, { lon = it; it.toDoubleOrNull()?.let { v -> prefs.lon = v } },
+                    Modifier.weight(1f), label = { Text(l.t("خط الطول", "Longitude")) }, singleLine = true)
+            }
+            val (fajr, maghrib) = remember(lat, lon) {
+                prayerTimes(LocalDate.now(), prefs.lat, prefs.lon, ZoneId.systemDefault())
+            }
+            Text(l.t("النهاردة تقريبًا: الفجر $fajr • المغرب $maghrib",
+                "Today approx: Fajr $fajr • Maghrib $maghrib"), color = Color.Gray, fontSize = 13.sp)
+        }
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF4E0)), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(l.t("عشان التنبيهات توصلك على ColorOS (OPPO)", "So reminders reach you on ColorOS (OPPO)"),
+                        fontWeight = FontWeight.Bold)
+                    Text(l.t("1) اسمح بالإشعارات لخطوة.\n2) فعّل «التشغيل التلقائي» Auto-launch لخطوة من إعدادات التطبيقات.\n3) خلي البطارية «بدون قيود» لخطوة.\n4) اسمح بالمنبهات الدقيقة لو النظام طلب.",
+                        "1) Allow notifications.\n2) Enable Auto-launch for Khatwa.\n3) Set battery to unrestricted.\n4) Allow exact alarms if asked."), fontSize = 14.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = {
+                            ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:" + ctx.packageName)))
+                        }) { Text(l.t("إعدادات التطبيق", "App settings")) }
+                        if (Build.VERSION.SDK_INT >= 31) OutlinedButton(onClick = {
+                            runCatching { ctx.startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                                Uri.parse("package:" + ctx.packageName))) }
+                        }) { Text(l.t("المنبهات الدقيقة", "Exact alarms")) }
+                    }
+                }
+            }
+        }
+        item {
+            Text(l.t("النسخ الاحتياطي", "Backup"), fontWeight = FontWeight.Bold, fontSize = 17.sp)
+            Text(l.t("كل بياناتك على موبايلك بس، من غير إنترنت ولا حسابات. صدّر ملف JSON واحد واحتفظ بيه.",
+                "All data stays on your phone, no internet or accounts. Export one JSON file and keep it safe."),
+                color = Color.Gray, fontSize = 13.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { createDoc.launch("khatwa-backup.json") }) { Text(l.t("تصدير وحفظ", "Export")) }
+                OutlinedButton(onClick = {
+                    scope.launch {
+                        val dir = File(ctx.cacheDir, "shared").apply { mkdirs() }
+                        val file = File(dir, "khatwa-backup.json")
+                        file.writeText(vm.exportText())
+                        val uri = FileProvider.getUriForFile(ctx, "com.ahmed.khatwa.files", file)
+                        ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                            type = "application/json"; putExtra(Intent.EXTRA_STREAM, uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }, l.t("شارك النسخة الاحتياطية", "Share backup")))
+                    }
+                }) { Text(l.t("مشاركة", "Share")) }
+                OutlinedButton(onClick = { openDoc.launch(arrayOf("application/json", "*/*")) }) {
+                    Text(l.t("استيراد", "Import"))
+                }
+            }
+        }
+        item {
+            Text(l.t("خطوة v1.0.0 — لوكال 100%، بدون صلاحية إنترنت.",
+                "Khatwa v1.0.0 — 100% local, no internet permission."), color = Color.Gray, fontSize = 13.sp)
+        }
+    }
+    pendingImport?.let { backup ->
+        AlertDialog(onDismissRequest = { pendingImport = null },
+            title = { Text(l.t("استبدال البيانات؟", "Replace data?")) },
+            text = { Text(l.t("الملف فيه ${backup.tasks.size} مهمة و${backup.goals.size} هدف. الاستيراد هيستبدل بياناتك الحالية كلها.",
+                "File has ${backup.tasks.size} tasks and ${backup.goals.size} goals. Import replaces all current data.")) },
+            confirmButton = {
+                Button(onClick = {
+                    vm.importBackup(backup) {
+                        Toast.makeText(ctx, l.t("تمت الاستعادة", "Restored"), Toast.LENGTH_SHORT).show()
+                    }
+                    pendingImport = null
+                }) { Text(l.t("استبدل", "Replace")) }
+            },
+            dismissButton = { TextButton(onClick = { pendingImport = null }) { Text(l.t("إلغاء", "Cancel")) } })
+    }
+}
