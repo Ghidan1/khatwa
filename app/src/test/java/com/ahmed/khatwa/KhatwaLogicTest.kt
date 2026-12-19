@@ -58,7 +58,7 @@ class KhatwaLogicTest {
         val s = snoozed(t, 60, now = 10_000)
         assertEquals(RepeatType.DAILY, s.repeat)
         assertEquals(3, s.snoozeCount)
-        assertEquals(10_000 + 3_600_000, s.dueAt)
+        assertEquals(3_610_000L, s.dueAt)
         val tom = snoozeToTomorrow(t, now, zone)
         assertEquals(LocalDate.of(2026, 12, 20),
             java.time.Instant.ofEpochMilli(tom.dueAt!!).atZone(zone).toLocalDate())
