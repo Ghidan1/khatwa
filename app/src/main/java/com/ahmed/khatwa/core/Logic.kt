@@ -34,7 +34,9 @@ data class TaskItem(
     val doneAt: Long? = null,
     val prayerAnchor: PrayerAnchor = PrayerAnchor.NONE,
     val placeTag: PlaceTag = PlaceTag.NONE,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val originalText: String? = null,      // raw spoken/shared text, kept for reference
+    val audioPath: String? = null          // app-private audio file, if any
 )
 
 data class GoalItem(val id: Long = 0, val title: String, val createdAt: Long = System.currentTimeMillis())
@@ -45,28 +47,127 @@ data class StepItem(
 
 // ---------- Voice / quick-add parsing (Arabic first, English basics) ----------
 
-data class ParsedTask(val title: String, val dueAt: Long?)
+data class ParsedTask(
+    val title: String,
+    val dueAt: Long?,
+    val originalText: String = "",
+    val cleanedText: String = "",
+    val assumption: String? = null,        // human-readable guess the user must confirm
+    val needsConfirmation: Boolean = false,
+    val priority: Priority = Priority.NORMAL
+)
 
 private val arabicDigits = mapOf('٠' to '0','١' to '1','٢' to '2','٣' to '3','٤' to '4','٥' to '5','٦' to '6','٧' to '7','٨' to '8','٩' to '9')
 fun normalizeDigits(s: String) = s.map { arabicDigits[it] ?: it }.joinToString("")
 
+// Filler that is safe to drop anywhere as a standalone token. Deliberately small:
+// words that can carry meaning (زي "طيب" بمعنى جيد، "بص" كفعل) only drop at the start.
+private val fillerAnywhere = setOf("يعني", "امم", "اممم", "ممم", "اه", "آه", "إمم")
+private val fillerLeading = setOf("طيب", "بص", "بصي", "اسمع", "يعني", "اه", "آه", "امم", "ممم", "هو", "هي", "بقولك", "بقول لك")
+
+/**
+ * Conservative cleanup of spoken/shared text: drops hesitation filler and
+ * immediately repeated words, normalizes spacing/punctuation. Never removes
+ * content words; the raw text is kept separately on the task.
+ */
+fun cleanSpokenText(raw: String): String {
+    var text = normalizeDigits(raw).replace(Regex("[\\r\\n\\t]+"), " ")
+    text = text.replace(Regex("\\s+([،,.؟?!:؛])"), "$1")
+    text = text.replace(Regex("([،,.؟?!:؛])\\1+"), "$1")
+    val tokens = text.split(Regex("\\s+")).filter { it.isNotBlank() }
+    val out = mutableListOf<String>()
+    for ((i, tok) in tokens.withIndex()) {
+        val bare = tok.trim('،', ',', '.', '؟', '?', '!', ':', '؛')
+        if (bare in fillerAnywhere) continue
+        if (out.isEmpty() && bare in fillerLeading) continue
+        // drop immediately repeated word (أكلم أكلم المدير)
+        val prevBare = out.lastOrNull()?.trim('،', ',', '.', '؟', '?', '!', ':', '؛')
+        if (prevBare != null && prevBare.equals(bare, ignoreCase = true) && bare.isNotEmpty()) continue
+        out += tok
+    }
+    // a leading filler may only become leading after earlier drops; loop once more
+    while (out.isNotEmpty() && out.first().trim('،', ',', '.', '؟', '?', '!', ':', '؛') in fillerLeading) out.removeAt(0)
+    return out.joinToString(" ").replace(Regex("\\s+"), " ").trim().trim('-', '،', ',', '.').trim()
+}
+
+/** Short clean title: first meaningful clause, capped, from an already date/time-stripped text. */
+fun extractTitle(cleaned: String): String {
+    var t = cleaned.replace(Regex("\\s+"), " ").trim().trim('-', '،', ',', '.').trim()
+    // first clause only when the sentence is long and clearly continues
+    val clauseSplit = Regex("""[،.؛]\s+|\s+وبعدين\s+|\s+بعدين\s+""").split(t)
+    if (clauseSplit.size > 1 && clauseSplit[0].split(" ").size >= 3) t = clauseSplit[0].trim()
+    val words = t.split(" ").filter { it.isNotBlank() }
+    if (words.size > 10) t = words.take(10).joinToString(" ")
+    if (t.length > 70) t = t.take(70).substringBeforeLast(" ").ifBlank { t.take(70) }
+    return t.trim()
+}
+
+private val weekdayNames: List<Pair<List<String>, DayOfWeek>> = listOf(
+    listOf("الأحد", "الاحد", "حد") to DayOfWeek.SUNDAY,
+    listOf("الاتنين", "الاثنين", "الإثنين") to DayOfWeek.MONDAY,
+    listOf("التلات", "الثلاثاء", "التلاتاء") to DayOfWeek.TUESDAY,
+    listOf("الأربعاء", "الاربعاء", "الأربع", "الاربع") to DayOfWeek.WEDNESDAY,
+    listOf("الخميس") to DayOfWeek.THURSDAY,
+    listOf("الجمعة", "الجمعه") to DayOfWeek.FRIDAY,
+    listOf("السبت") to DayOfWeek.SATURDAY
+)
+
 /**
  * Parses phrases like: "فكرني بكرة 9 أكلم المدير", "بعد ساعة أشرب مية",
- * "النهاردة 6 مساء أروح الجيم", "tomorrow 9 call manager".
- * [now] injectable for tests. No time found -> due today end-of-day marker (null time, caller uses today).
+ * "بكرة آخر اليوم ابعت التقرير", "الأحد الجاي أراجع الخطة", "كمان يومين أزور أهلي",
+ * "النهاردة بالليل أقرأ", "بعد الاجتماع أبعت الملخص" (suggestion, needs confirmation).
+ * [now] injectable for tests. Every guessed time is reported in [ParsedTask.assumption]
+ * and the UI always shows a confirmation screen before saving voice/shared input.
  */
 fun parseSpokenTask(raw: String, now: LocalDateTime = LocalDateTime.now(), zone: ZoneId = ZoneId.systemDefault()): ParsedTask {
-    var text = normalizeDigits(raw).trim()
+    val original = raw.trim()
+    var text = cleanSpokenText(raw)
+    val cleaned = text
     var date: LocalDate? = null
     var time: LocalTime? = null
     var relativeMinutes: Long? = null
+    var assumption: String? = null
+    var needsConfirmation = false
+    var priority = Priority.NORMAL
 
     fun strip(vararg phrases: String) {
         for (p in phrases) text = text.replace(p, " ", ignoreCase = true)
     }
     strip("فكرني", "ذكرني", "remind me to", "remind me")
 
+    // priority keywords (kept out of the title)
+    if (listOf("عاجل", "ضروري", "مهم جدا", "مهم جدًا", "أولوية عالية").any { text.contains(it) }) {
+        priority = Priority.HIGH
+        strip("عاجل", "ضروري", "مهم جدا", "مهم جدًا", "أولوية عالية")
+    }
+
+    // "after the meeting" style: no clock time exists, propose one for confirmation
+    val afterEvent = listOf("بعد الاجتماع", "بعد ما أخلص الاجتماع", "بعد ما اخلص الاجتماع", "بعد الشغل", "لما أرجع", "لما ارجع")
+        .firstOrNull { text.contains(it) }
+    if (afterEvent != null) {
+        strip(afterEvent)
+        needsConfirmation = true
+        assumption = "«$afterEvent» من غير ساعة مؤكدة — اقترحنا ميعاد تقريبي، عدّله لو مش مناسب"
+        val due = now.plusHours(2)
+        return ParsedTask(extractTitle(cleanSpokenText(text)).ifBlank { extractTitle(cleaned) },
+            due.atZone(zone).toInstant().toEpochMilli(), original, cleaned, assumption, true, priority)
+    }
+
+    // relative days first (كمان يومين / بعد 3 أيام) — before generic بعد/بكرة handling
+    val relDays = Regex("""(?:كمان|بعد)\s+(\d+)\s*(يوم|أيام|ايام)""").find(text)
     when {
+        text.contains("كمان يومين") || text.contains("بعد يومين") -> {
+            date = now.toLocalDate().plusDays(2); strip("كمان يومين", "بعد يومين")
+        }
+        relDays != null -> {
+            date = now.toLocalDate().plusDays(relDays.groupValues[1].toLong())
+            text = text.replace(relDays.value, " ")
+        }
+        text.contains("الأسبوع الجاي") || text.contains("الاسبوع الجاي") || text.contains("الأسبوع القادم") -> {
+            date = now.toLocalDate().plusDays(7)
+            strip("الأسبوع الجاي", "الاسبوع الجاي", "الأسبوع القادم")
+            assumption = "الأسبوع الجاي اتحسبت نفس اليوم بعد 7 أيام — عدّل التاريخ لو قصدك يوم تاني"
+        }
         text.contains("بعد بكرة") || text.contains("بعد غد") -> { date = now.toLocalDate().plusDays(2); strip("بعد بكرة", "بعد غد") }
         text.contains("بكرة") || text.contains("بكره") || text.contains("غدا") || text.contains("غدًا") || text.contains("tomorrow", true) -> {
             date = now.toLocalDate().plusDays(1); strip("بكرة", "بكره", "غدا", "غدًا", "tomorrow")
@@ -75,48 +176,90 @@ fun parseSpokenTask(raw: String, now: LocalDateTime = LocalDateTime.now(), zone:
             date = now.toLocalDate(); strip("النهاردة", "النهارده", "اليوم", "today")
         }
     }
-    // relative: بعد ساعة / بعد ساعتين / بعد N ساعة / بعد N دقيقة / in N hours
+    // weekday names (الأحد الجاي / يوم الخميس / الجمعة)
+    if (date == null) {
+        for ((names, dow) in weekdayNames) {
+            val hit = names.firstOrNull { name ->
+                Regex("""(?<![\p{L}\p{N}])(?:يوم\s+)?${Regex.escape(name)}(?:\s+(الجاي|القادم|اللي جاي))?(?![\p{L}\p{N}])""").containsMatchIn(text)
+            } ?: continue
+            val m = Regex("""(?<![\p{L}\p{N}])(?:يوم\s+)?${Regex.escape(hit)}(?:\s+(الجاي|القادم|اللي جاي))?(?![\p{L}\p{N}])""").find(text)!!
+            val explicitNext = m.groupValues[1].isNotEmpty()
+            var delta = (dow.value - now.dayOfWeek.value + 7) % 7
+            if (delta == 0 && explicitNext) delta = 7
+            date = now.toLocalDate().plusDays(delta.toLong())
+            text = text.replace(m.value, " ")
+            break
+        }
+    }
+    // part-of-day defaults, only when no explicit clock time is present
+    // ("9 بالليل" must stay 21:00, not become the 20:00 default)
+    val hasExplicitClock = Regex("""(?:الساعة|الساعه)\s*\d|\d{1,2}:\d{2}|\d{1,2}\s*(صباحا|صباحًا|الصبح|مساء|مساءً|بالليل|ظهرا|العصر|am|pm)""")
+        .containsMatchIn(text)
+    if (!hasExplicitClock) when {
+        text.contains("آخر اليوم") || text.contains("اخر اليوم") -> {
+            time = LocalTime.of(17, 0); strip("آخر اليوم", "اخر اليوم")
+            assumption = "آخر اليوم اتحسبت 5:00 مساءً — تقدر تعدلها"
+            if (date == null) date = now.toLocalDate()
+        }
+        text.contains("بالليل") -> {
+            time = LocalTime.of(20, 0); strip("بالليل")
+            assumption = "بالليل اتحسبت 8:00 مساءً — تقدر تعدلها"
+            if (date == null) date = now.toLocalDate()
+        }
+        (text.contains("الصبح") || text.contains("صباحا") || text.contains("صباحًا")) -> {
+            time = LocalTime.of(9, 0); strip("الصبح", "صباحا", "صباحًا")
+            assumption = "الصبح اتحسبت 9:00 صباحًا — تقدر تعدلها"
+            if (date == null) date = now.toLocalDate()
+        }
+    }
+    // relative: بعد ساعة / بعد ساعتين / بعد N ساعة / بعد N دقيقة
     val relHour = Regex("""بعد\s+(\d+)\s*(ساعة|ساعات|ساعه)""").find(text)
     val relMin = Regex("""بعد\s+(\d+)\s*(دقيقة|دقائق|دقيقه)""").find(text)
     when {
         text.contains("بعد ساعتين") -> { relativeMinutes = 120; strip("بعد ساعتين") }
-        text.contains("بعد ساعة") || text.contains("بعد ساعه") -> { relativeMinutes = 60; strip("بعد ساعة", "بعد ساعه") }
         text.contains("بعد نص ساعة") -> { relativeMinutes = 30; strip("بعد نص ساعة") }
+        text.contains("بعد ساعة") || text.contains("بعد ساعه") -> { relativeMinutes = 60; strip("بعد ساعة", "بعد ساعه") }
         relHour != null -> { relativeMinutes = relHour.groupValues[1].toLong() * 60; text = text.replace(relHour.value, " ") }
         relMin != null -> { relativeMinutes = relMin.groupValues[1].toLong(); text = text.replace(relMin.value, " ") }
     }
     if (relativeMinutes != null) {
         val due = now.plusMinutes(relativeMinutes)
-        return ParsedTask(cleanTitle(text), due.atZone(zone).toInstant().toEpochMilli())
+        return ParsedTask(extractTitle(cleanSpokenText(text)).ifBlank { extractTitle(cleaned) },
+            due.atZone(zone).toInstant().toEpochMilli(), original, cleaned, assumption, needsConfirmation, priority)
     }
-    // clock time: الساعة 9 / 9 صباحا / 6 مساء / 18:30 / 9:30
+    // clock time: الساعة 9 / 9 صباحا / 6 مساء / 18:30 / bare 9 at start or end.
+    // A bare number in the middle ("ابعت 3 أجهزة بكرة") is a count, not a time.
     val clock = Regex("""(?:الساعة|الساعه)?\s*(\d{1,2})(?::(\d{2}))?\s*(صباحا|صباحًا|الصبح|مساء|مساءً|بالليل|ظهرا|العصر|am|pm)?""")
-    val m = clock.find(text)
-    if (m != null && (m.value.contains("الساع") || m.groupValues[2].isNotEmpty() || m.groupValues[3].isNotEmpty() || date != null)) {
+    val m = clock.findAll(text).firstOrNull { cand ->
+        val hasMarker = cand.value.contains("الساع") || cand.groupValues[2].isNotEmpty() || cand.groupValues[3].isNotEmpty()
+        val atEdge = text.substring(0, cand.range.first).isBlank() || text.substring(cand.range.last + 1).isBlank()
+        (hasMarker || (date != null && atEdge)) && cand.groupValues[1].toInt() in 0..23
+    }
+    if (m != null) {
         var h = m.groupValues[1].toInt()
         val min = m.groupValues[2].toIntOrNull() ?: 0
         val suffix = m.groupValues[3]
-        if (h in 0..23 && min in 0..59) {
+        if (min in 0..59) {
             if ((suffix in listOf("مساء", "مساءً", "بالليل", "العصر", "pm")) && h < 12) h += 12
             if (suffix == "ظهرا" && h < 12) h = 12
             if ((suffix in listOf("صباحا", "صباحًا", "الصبح", "am")) && h == 12) h = 0
             time = LocalTime.of(h % 24, min)
+            assumption = null // explicit clock time wins over part-of-day guess
             text = text.replace(m.value, " ")
         }
     }
-    val title = cleanTitle(text).ifBlank { cleanTitle(raw) }
+    val title = extractTitle(cleanSpokenText(text)).ifBlank { extractTitle(cleaned) }
     val dueDate = date ?: now.toLocalDate()
     val due = if (time != null) {
         var dt = LocalDateTime.of(dueDate, time)
         if (date == null && dt.isBefore(now)) dt = dt.plusDays(1)
         dt.atZone(zone).toInstant().toEpochMilli()
     } else if (date != null) {
+        assumption = assumption ?: "مفيش ساعة مذكورة — اتحطت 9:00 صباحًا، تقدر تعدلها"
         LocalDateTime.of(dueDate, LocalTime.of(9, 0)).atZone(zone).toInstant().toEpochMilli()
     } else null // no time mentioned: today's task, no alarm time
-    return ParsedTask(title, due)
+    return ParsedTask(title, due, original, cleaned, assumption, needsConfirmation, priority)
 }
-
-private fun cleanTitle(s: String) = s.replace(Regex("\\s+"), " ").trim().trim('-', '،', ',', '.').trim()
 
 // ---------- Recurrence & snooze ----------
 
@@ -239,7 +382,7 @@ fun weekReview(tasks: List<TaskItem>, now: Long = System.currentTimeMillis()): W
 
 fun exportJson(tasks: List<TaskItem>, goals: List<GoalItem>, steps: List<StepItem>): String {
     val root = JSONObject()
-    root.put("app", "khatwa"); root.put("version", 1)
+    root.put("app", "khatwa"); root.put("version", 2)
     root.put("exportedAt", System.currentTimeMillis())
     root.put("tasks", JSONArray().apply { tasks.forEach { t ->
         put(JSONObject().apply {
@@ -250,6 +393,7 @@ fun exportJson(tasks: List<TaskItem>, goals: List<GoalItem>, steps: List<StepIte
             put("snoozeCount", t.snoozeCount); put("done", t.done)
             put("doneAt", t.doneAt ?: JSONObject.NULL); put("prayerAnchor", t.prayerAnchor.name)
             put("placeTag", t.placeTag.name); put("createdAt", t.createdAt)
+            put("originalText", t.originalText ?: JSONObject.NULL)
         })
     }})
     root.put("goals", JSONArray().apply { goals.forEach { g ->
@@ -288,7 +432,9 @@ fun importJson(text: String): Backup {
             done = o.optBoolean("done"), doneAt = o.optLongOrNull("doneAt"),
             prayerAnchor = runCatching { PrayerAnchor.valueOf(o.optString("prayerAnchor")) }.getOrDefault(PrayerAnchor.NONE),
             placeTag = runCatching { PlaceTag.valueOf(o.optString("placeTag")) }.getOrDefault(PlaceTag.NONE),
-            createdAt = o.optLong("createdAt", System.currentTimeMillis())
+            createdAt = o.optLong("createdAt", System.currentTimeMillis()),
+            originalText = if (o.isNull("originalText")) null else o.optString("originalText").ifBlank { null }
+            // audioPath intentionally not restored: the JSON backup does not carry audio files
         )
     }
     val goals = (0 until goalsArr.length()).map { i ->

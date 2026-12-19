@@ -10,6 +10,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.room.Update
 import com.ahmed.khatwa.core.GoalItem
 import com.ahmed.khatwa.core.PlaceTag
@@ -26,18 +28,21 @@ data class TaskEntity(
     val title: String, val dueAt: Long?, val priority: String, val goalId: Long?,
     val repeat: String, val repeatDaysMask: Int, val repeatEveryDays: Int,
     val paused: Boolean, val snoozeCount: Int, val done: Boolean, val doneAt: Long?,
-    val prayerAnchor: String, val placeTag: String, val createdAt: Long
+    val prayerAnchor: String, val placeTag: String, val createdAt: Long,
+    val originalText: String? = null, val audioPath: String? = null
 ) {
     fun toItem() = TaskItem(id, title, dueAt,
         runCatching { Priority.valueOf(priority) }.getOrDefault(Priority.NORMAL), goalId,
         runCatching { RepeatType.valueOf(repeat) }.getOrDefault(RepeatType.NONE),
         repeatDaysMask, repeatEveryDays, paused, snoozeCount, done, doneAt,
         runCatching { PrayerAnchor.valueOf(prayerAnchor) }.getOrDefault(PrayerAnchor.NONE),
-        runCatching { PlaceTag.valueOf(placeTag) }.getOrDefault(PlaceTag.NONE), createdAt)
+        runCatching { PlaceTag.valueOf(placeTag) }.getOrDefault(PlaceTag.NONE), createdAt,
+        originalText, audioPath)
     companion object {
         fun of(t: TaskItem) = TaskEntity(t.id, t.title, t.dueAt, t.priority.name, t.goalId,
             t.repeat.name, t.repeatDaysMask, t.repeatEveryDays, t.paused, t.snoozeCount,
-            t.done, t.doneAt, t.prayerAnchor.name, t.placeTag.name, t.createdAt)
+            t.done, t.doneAt, t.prayerAnchor.name, t.placeTag.name, t.createdAt,
+            t.originalText, t.audioPath)
     }
 }
 
@@ -80,13 +85,21 @@ interface KhatwaDao {
     @Query("DELETE FROM steps") suspend fun clearSteps()
 }
 
-@Database(entities = [TaskEntity::class, GoalEntity::class, StepEntity::class], version = 1, exportSchema = false)
+@Database(entities = [TaskEntity::class, GoalEntity::class, StepEntity::class], version = 2, exportSchema = false)
 abstract class KhatwaDb : RoomDatabase() {
     abstract fun dao(): KhatwaDao
     companion object {
         @Volatile private var instance: KhatwaDb? = null
+        // v1 -> v2: original spoken text + optional audio file path. Additive only, data preserved.
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE tasks ADD COLUMN originalText TEXT")
+                db.execSQL("ALTER TABLE tasks ADD COLUMN audioPath TEXT")
+            }
+        }
         fun get(ctx: Context): KhatwaDb = instance ?: synchronized(this) {
-            instance ?: Room.databaseBuilder(ctx.applicationContext, KhatwaDb::class.java, "khatwa.db").build().also { instance = it }
+            instance ?: Room.databaseBuilder(ctx.applicationContext, KhatwaDb::class.java, "khatwa.db")
+                .addMigrations(MIGRATION_1_2).build().also { instance = it }
         }
     }
 }

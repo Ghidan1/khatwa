@@ -91,4 +91,94 @@ class KhatwaLogicTest {
         assertThrows(IllegalArgumentException::class.java) { importJson("{\"app\":\"other\"}") }
         assertThrows(IllegalArgumentException::class.java) { importJson("not json") }
     }
+
+    // ---------- v1.1.0: filtering, deeper dates, confirmation assumptions ----------
+
+    private fun dueOf(p: ParsedTask) =
+        java.time.Instant.ofEpochMilli(p.dueAt!!).atZone(zone).toLocalDateTime()
+
+    @Test fun filterFillerAndRepeats() {
+        assertEquals("أكلم المدير بكرة", cleanSpokenText("طيب يعني اه أكلم أكلم المدير بكرة"))
+        assertEquals("ابعت التقرير", cleanSpokenText("بص امم ابعت ابعت التقرير"))
+        // meaningful words survive: طيب inside a sentence is kept
+        assertEquals("الجو طيب النهاردة", cleanSpokenText("الجو طيب النهاردة"))
+        assertEquals("أشتري طلبات البيت", cleanSpokenText("  أشتري   طلبات  البيت . "))
+    }
+
+    @Test fun extractShortTitleFromLongSentence() {
+        val p = parseSpokenTask("طيب يعني بكرة آخر اليوم ابعت على الثريد الأجهزة اللي لسه أوفلاين، وقول للي بعت الميل إن فيه تلاتة مش ظاهرين", now, zone)
+        assertEquals("ابعت على الثريد الأجهزة اللي لسه أوفلاين", p.title)
+        assertEquals(LocalDateTime.of(2026, 12, 20, 17, 0), dueOf(p))
+        assertNotNull(p.assumption)
+        assertTrue(p.originalText.contains("أوفلاين"))
+    }
+
+    @Test fun tomorrowMorningAndTonight() {
+        val morning = parseSpokenTask("بكرة الصبح أراجع الخطة", now, zone)
+        assertEquals(LocalDateTime.of(2026, 12, 20, 9, 0), dueOf(morning))
+        assertEquals("أراجع الخطة", morning.title)
+        val night = parseSpokenTask("النهاردة بالليل أقرأ عشر صفحات", now, zone)
+        assertEquals(LocalDateTime.of(2026, 12, 19, 20, 0), dueOf(night))
+        assertEquals("أقرأ عشر صفحات", night.title)
+    }
+
+    @Test fun weekdayNextAndInTwoDaysAndNextWeek() {
+        // now = Saturday 2026-12-19
+        val sunday = parseSpokenTask("الأحد الجاي أزور أهلي", now, zone)
+        assertEquals(LocalDate.of(2026, 12, 20), dueOf(sunday).toLocalDate())
+        assertEquals("أزور أهلي", sunday.title)
+        val saturdayNext = parseSpokenTask("السبت الجاي ألعب كورة", now, zone)
+        assertEquals(LocalDate.of(2026, 12, 26), dueOf(saturdayNext).toLocalDate())
+        val twoDays = parseSpokenTask("كمان يومين أستلم الطلب", now, zone)
+        assertEquals(LocalDate.of(2026, 12, 21), dueOf(twoDays).toLocalDate())
+        val nextWeek = parseSpokenTask("الأسبوع الجاي أبدأ الكورس", now, zone)
+        assertEquals(LocalDate.of(2026, 12, 26), dueOf(nextWeek).toLocalDate())
+        assertNotNull(nextWeek.assumption)
+    }
+
+    @Test fun afterMeetingNeedsConfirmation() {
+        val p = parseSpokenTask("بعد الاجتماع ابعت الملخص للفريق", now, zone)
+        assertTrue(p.needsConfirmation)
+        assertNotNull(p.assumption)
+        assertEquals("ابعت الملخص للفريق", p.title)
+        assertEquals(now.plusHours(2), dueOf(p))
+    }
+
+    @Test fun bareNumberInMiddleIsCountNotTime() {
+        val p = parseSpokenTask("بكرة ابعت 3 أجهزة للصيانة", now, zone)
+        assertEquals("ابعت 3 أجهزة للصيانة", p.title)
+        assertEquals(LocalDateTime.of(2026, 12, 20, 9, 0), dueOf(p)) // date-only default, confirmed in UI
+    }
+
+    @Test fun priorityKeywordAndOriginalKept() {
+        val p = parseSpokenTask("يعني فكرني بكرة 9 أكلم المدير ضروري", now, zone)
+        assertEquals(Priority.HIGH, p.priority)
+        assertEquals("أكلم المدير", p.title)
+        assertTrue(p.originalText.startsWith("يعني"))
+    }
+
+    @Test fun jsonBackupKeepsOriginalTextAndReadsV1() {
+        val tasks = listOf(TaskItem(title = "ابعت التقرير", dueAt = 42L, originalText = "طيب يعني ابعت التقرير بكرة"))
+        val back = importJson(exportJson(tasks, emptyList(), emptyList()))
+        assertEquals("طيب يعني ابعت التقرير بكرة", back.tasks[0].originalText)
+        assertNull(back.tasks[0].audioPath) // audio files are not carried in JSON
+        val v1 = """{"app":"khatwa","version":1,"tasks":[{"id":1,"title":"قديمة","createdAt":5}],"goals":[],"steps":[]}"""
+        val old = importJson(v1)
+        assertEquals("قديمة", old.tasks[0].title)
+        assertNull(old.tasks[0].originalText)
+    }
+
+    @Test fun explicitClockBeatsPartOfDayDefault() {
+        val p = parseSpokenTask("بكرة 9 بالليل أكلم المدير", now, zone)
+        assertEquals(LocalDateTime.of(2026, 12, 20, 21, 0), dueOf(p))
+        val nightCount = parseSpokenTask("النهاردة بالليل ابعت 3 أجهزة", now, zone)
+        assertEquals(LocalDateTime.of(2026, 12, 19, 20, 0), dueOf(nightCount))
+        assertEquals("ابعت 3 أجهزة", nightCount.title)
+    }
+
+    @Test fun weekdayNameNotMatchedInsideWord() {
+        val p = parseSpokenTask("أكلم واحد من الفريق", now, zone)
+        assertNull(p.dueAt)
+        assertEquals("أكلم واحد من الفريق", p.title)
+    }
 }

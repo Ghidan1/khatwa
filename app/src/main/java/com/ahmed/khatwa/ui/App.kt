@@ -1,7 +1,11 @@
 package com.ahmed.khatwa.ui
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.MediaPlayer
+import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -26,6 +30,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -43,6 +48,14 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 val Green = Color(0xFF146E55)
+
+/** Incoming ACTION_SEND payloads, consumed once by the confirmation screen. */
+object ShareInbox {
+    val pendingText = MutableStateFlow<String?>(null)
+    val pendingAudioPath = MutableStateFlow<String?>(null)
+}
+
+data class PendingConfirm(val parsed: ParsedTask, val audioPath: String? = null)
 val GreenLight = Color(0xFFEBF8F0)
 
 class KhatwaViewModel : ViewModel() {
@@ -83,7 +96,9 @@ class KhatwaViewModel : ViewModel() {
         KhatwaWidget.refresh(appCtx)
     }
     fun deleteTask(task: TaskItem) = viewModelScope.launch {
-        Notify.cancel(appCtx, task.id); dao.deleteTask(task.id); KhatwaWidget.refresh(appCtx)
+        Notify.cancel(appCtx, task.id); dao.deleteTask(task.id)
+        task.audioPath?.let { runCatching { File(it).delete() } }
+        KhatwaWidget.refresh(appCtx)
     }
     fun toggleTask(task: TaskItem) {
         val now = System.currentTimeMillis()
@@ -122,6 +137,7 @@ class KhatwaViewModel : ViewModel() {
         dao.allTasks().map { it.toItem() }, dao.allGoals().map { it.toItem() }, dao.allSteps().map { it.toItem() })
 
     fun importBackup(backup: Backup, done: () -> Unit) = viewModelScope.launch {
+        dao.allTasks().forEach { it.audioPath?.let { path -> runCatching { File(path).delete() } } }
         dao.clearTasks(); dao.clearGoals(); dao.clearSteps()
         backup.goals.forEach { dao.upsertGoal(GoalEntity(it.id, it.title, it.createdAt)) }
         backup.steps.forEach { dao.upsertStep(StepEntity(it.id, it.goalId, it.title, it.done, it.doneAt, it.sortOrder)) }
@@ -147,6 +163,22 @@ fun KhatwaApp(vm: KhatwaViewModel = viewModel()) {
     CompositionLocalProvider(LocalLayoutDirection provides if (l.ar) LayoutDirection.Rtl else LayoutDirection.Ltr) {
         MaterialTheme(colorScheme = scheme) {
             var tab by remember { mutableIntStateOf(0) }
+            var pendingConfirm by remember { mutableStateOf<PendingConfirm?>(null) }
+            val sharedText by ShareInbox.pendingText.collectAsState()
+            val sharedAudio by ShareInbox.pendingAudioPath.collectAsState()
+            LaunchedEffect(sharedText) {
+                sharedText?.let { pendingConfirm = PendingConfirm(parseSpokenTask(it)); ShareInbox.pendingText.value = null }
+            }
+            LaunchedEffect(sharedAudio) {
+                sharedAudio?.let { path ->
+                    pendingConfirm = PendingConfirm(
+                        ParsedTask(title = "", dueAt = null,
+                            assumption = "الصوت اتحفظ عندك. التحويل التلقائي من ملف صوتي مش متاح أوفلاين بموثوقية، فاسمعه واملِ أو اكتب المهمة بنفسك قبل الحفظ.",
+                            needsConfirmation = true),
+                        audioPath = path)
+                    ShareInbox.pendingAudioPath.value = null
+                }
+            }
             val tasks by vm.tasks.collectAsState()
             val goals by vm.goals.collectAsState()
             val steps by vm.steps.collectAsState()
@@ -168,7 +200,7 @@ fun KhatwaApp(vm: KhatwaViewModel = viewModel()) {
                         Text(l.t("مهام وأهداف، خطوة بخطوة", "Tasks and goals, step by step"), color = Color(0xFFCDEBDC), fontSize = 14.sp)
                     }
                     when (tab) {
-                        0 -> TodayTab(vm, tasks, goals, l)
+                        0 -> TodayTab(vm, tasks, goals, l) { parsed, audio -> pendingConfirm = PendingConfirm(parsed, audio) }
                         1 -> GoalsTab(vm, goals, steps, l)
                         2 -> ReviewTab(vm, tasks, steps, prefs, l)
                         else -> SettingsTab(vm, prefs, l,
@@ -176,6 +208,15 @@ fun KhatwaApp(vm: KhatwaViewModel = viewModel()) {
                             onDark = { dark = it; prefs.dark = it })
                     }
                 }
+            }
+            pendingConfirm?.let { pending ->
+                ConfirmParsedDialog(pending, l,
+                    onDismiss = {
+                        // unsaved shared/recorded audio does not linger
+                        pending.audioPath?.let { runCatching { File(it).delete() } }
+                        pendingConfirm = null
+                    },
+                    onSave = { task -> vm.saveTask(task); pendingConfirm = null })
             }
         }
     }
@@ -194,7 +235,7 @@ fun fmtDue(millis: Long?, l: L): String {
 }
 
 @Composable
-fun TodayTab(vm: KhatwaViewModel, tasks: List<TaskItem>, goals: List<GoalItem>, l: L) {
+fun TodayTab(vm: KhatwaViewModel, tasks: List<TaskItem>, goals: List<GoalItem>, l: L, onConfirm: (ParsedTask, String?) -> Unit) {
     val ctx = LocalContext.current
     var showAdd by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<TaskItem?>(null) }
@@ -208,11 +249,7 @@ fun TodayTab(vm: KhatwaViewModel, tasks: List<TaskItem>, goals: List<GoalItem>, 
     val voiceLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
         if (res.resultCode == Activity.RESULT_OK) {
             val spoken = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
-            if (!spoken.isNullOrBlank()) {
-                val parsed = parseSpokenTask(spoken)
-                vm.saveTask(TaskItem(title = parsed.title, dueAt = parsed.dueAt))
-                Toast.makeText(ctx, l.t("اتسجلت: ", "Added: ") + parsed.title, Toast.LENGTH_SHORT).show()
-            }
+            if (!spoken.isNullOrBlank()) onConfirm(parseSpokenTask(spoken), null)
         }
     }
     fun startVoice() {
@@ -226,6 +263,42 @@ fun TodayTab(vm: KhatwaViewModel, tasks: List<TaskItem>, goals: List<GoalItem>, 
         }
     }
 
+    // Optional in-app recording: the audio file stays attached to the task.
+    var recorder by remember { mutableStateOf<MediaRecorder?>(null) }
+    var recordingPath by remember { mutableStateOf<String?>(null) }
+    fun stopRecording() {
+        val rec = recorder ?: return
+        val path = recordingPath
+        runCatching { rec.stop() }
+        runCatching { rec.release() }
+        recorder = null; recordingPath = null
+        if (path != null && File(path).length() > 0) {
+            onConfirm(ParsedTask(title = "", dueAt = null,
+                assumption = "سجلت صوتك واتحفظ. اسمعه واملِ أو اكتب المهمة وميعادها قبل الحفظ.",
+                needsConfirmation = true), path)
+        } else Toast.makeText(ctx, l.t("التسجيل طلع فاضي، جرب تاني", "Recording was empty, try again"), Toast.LENGTH_SHORT).show()
+    }
+    fun startRecording() {
+        runCatching {
+            val dir = File(ctx.filesDir, "audio").apply { mkdirs() }
+            val file = File(dir, "rec_${System.currentTimeMillis()}.m4a")
+            val rec = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(ctx) else @Suppress("DEPRECATION") MediaRecorder()
+            rec.setAudioSource(MediaRecorder.AudioSource.MIC)
+            rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            rec.setOutputFile(file.absolutePath)
+            rec.prepare(); rec.start()
+            recorder = rec; recordingPath = file.absolutePath
+        }.onFailure {
+            Toast.makeText(ctx, l.t("مش قادر أبدأ التسجيل على الجهاز ده", "Cannot start recording on this device"), Toast.LENGTH_LONG).show()
+        }
+    }
+    val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) startRecording()
+        else Toast.makeText(ctx, l.t("لازم إذن الميكروفون للتسجيل", "Microphone permission is needed to record"), Toast.LENGTH_LONG).show()
+    }
+    DisposableEffect(Unit) { onDispose { runCatching { recorder?.release() } } }
+
     LazyColumn(Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
             Card(colors = CardDefaults.cardColors(containerColor = GreenLight), modifier = Modifier.fillMaxWidth()) {
@@ -233,8 +306,21 @@ fun TodayTab(vm: KhatwaViewModel, tasks: List<TaskItem>, goals: List<GoalItem>, 
                     Button(onClick = { startVoice() }, colors = ButtonDefaults.buttonColors(containerColor = Green)) {
                         Text(l.t("🎙  قول المهمة بصوتك", "🎙  Say the task"), fontSize = 17.sp)
                     }
-                    Text(l.t("«فكرني بكرة 9 أكلم المدير» — هتفهم الميعاد لوحدها",
-                        "\"tomorrow 9 call manager\" — time parsed automatically"), fontSize = 13.sp)
+                    Text(l.t("«فكرني بكرة 9 أكلم المدير» — هتتراجع قبل الحفظ",
+                        "\"tomorrow 9 call manager\" — reviewed before saving"), fontSize = 13.sp)
+                    Spacer(Modifier.height(8.dp))
+                    if (recorder == null) {
+                        OutlinedButton(onClick = {
+                            if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+                                startRecording() else micPermission.launch(Manifest.permission.RECORD_AUDIO)
+                        }) { Text(l.t("● سجل فويس واحفظه مع المهمة", "● Record a voice note with the task")) }
+                    } else {
+                        Button(onClick = { stopRecording() }, colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB3261E))) {
+                            Text(l.t("■ وقف التسجيل وراجع المهمة", "■ Stop and review the task"))
+                        }
+                    }
+                    Text(l.t("أو شارك فويس نوت أو نص من واتساب لخطوة وهيتحول لمهمة بعد مراجعتك.",
+                        "Or share a voice note or text from WhatsApp into Khatwa and review it as a task."), fontSize = 12.sp, color = Color.Gray)
                 }
             }
         }
@@ -333,6 +419,11 @@ fun TaskDialog(existing: TaskItem?, goals: List<GoalItem>, l: L, onDismiss: () -
         text = {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 item { OutlinedTextField(title, { title = it }, label = { Text(l.t("المهمة", "Task")) }, modifier = Modifier.fillMaxWidth()) }
+                if (!existing?.originalText.isNullOrBlank()) item {
+                    Text(l.t("النص الأصلي:", "Original text:"), fontWeight = FontWeight.Bold)
+                    Text(existing!!.originalText!!, color = Color.Gray, fontSize = 13.sp)
+                }
+                existing?.audioPath?.let { path -> item { AudioPlayButton(path, l) } }
                 item {
                     Text(l.t("اليوم والوقت", "Day and time"), fontWeight = FontWeight.Bold)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -429,6 +520,138 @@ fun TaskDialog(existing: TaskItem?, goals: List<GoalItem>, l: L, onDismiss: () -
                     repeatEveryDays = everyDays.toIntOrNull()?.coerceAtLeast(1) ?: 1,
                     paused = paused, prayerAnchor = prayer, placeTag = place, done = false))
             }) { Text(l.t("حفظ", "Save")) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(l.t("إلغاء", "Cancel")) } })
+}
+
+
+@Composable
+fun AudioPlayButton(path: String, l: L) {
+    var player by remember(path) { mutableStateOf<MediaPlayer?>(null) }
+    var playing by remember(path) { mutableStateOf(false) }
+    val exists = remember(path) { File(path).exists() }
+    DisposableEffect(path) { onDispose { runCatching { player?.release() } } }
+    if (!exists) {
+        Text(l.t("ملف الصوت مش موجود على الجهاز ده.", "Audio file is not on this device."), color = Color.Gray, fontSize = 13.sp)
+        return
+    }
+    OutlinedButton(onClick = {
+        if (playing) {
+            runCatching { player?.pause() }; playing = false
+        } else {
+            runCatching {
+                val mp = player ?: MediaPlayer().apply {
+                    setDataSource(path); prepare()
+                    setOnCompletionListener { playing = false }
+                }
+                player = mp; mp.start(); playing = true
+            }
+        }
+    }) { Text(if (playing) l.t("⏸ وقف الصوت", "⏸ Pause audio") else l.t("▶ اسمع الصوت الأصلي", "▶ Play original audio")) }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ConfirmParsedDialog(pending: PendingConfirm, l: L, onDismiss: () -> Unit, onSave: (TaskItem) -> Unit) {
+    val ctx = LocalContext.current
+    val zone = ZoneId.systemDefault()
+    var title by remember(pending) { mutableStateOf(pending.parsed.title) }
+    var original by remember(pending) { mutableStateOf(pending.parsed.originalText) }
+    var assumption by remember(pending) { mutableStateOf(pending.parsed.assumption) }
+    var priority by remember(pending) { mutableStateOf(pending.parsed.priority) }
+    var hasTime by remember(pending) { mutableStateOf(pending.parsed.dueAt != null) }
+    val initialDt = pending.parsed.dueAt?.let { Instant.ofEpochMilli(it).atZone(zone).toLocalDateTime() }
+        ?: LocalDateTime.of(LocalDate.now(), LocalTime.of(9, 0))
+    var dateText by remember(pending) { mutableStateOf(initialDt.toLocalDate().toString()) }
+    var timeText by remember(pending) { mutableStateOf(initialDt.toLocalTime().format(DateTimeFormatter.ofPattern("HH:mm"))) }
+
+    val dictation = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        if (res.resultCode == Activity.RESULT_OK) {
+            val spoken = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+            if (!spoken.isNullOrBlank()) {
+                val parsed = parseSpokenTask(spoken)
+                title = parsed.title; original = parsed.originalText
+                assumption = parsed.assumption; priority = parsed.priority
+                parsed.dueAt?.let { due ->
+                    val dt = Instant.ofEpochMilli(due).atZone(zone).toLocalDateTime()
+                    dateText = dt.toLocalDate().toString()
+                    timeText = dt.toLocalTime().format(DateTimeFormatter.ofPattern("HH:mm"))
+                    hasTime = true
+                }
+            }
+        }
+    }
+    fun startDictation() {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (l.ar) "ar-EG" else "en-US")
+            putExtra(RecognizerIntent.EXTRA_PROMPT, l.t("املِ المهمة وميعادها…", "Dictate the task and its time…"))
+        }
+        try { dictation.launch(intent) } catch (e: Exception) {
+            Toast.makeText(ctx, l.t("التعرف على الصوت مش متاح، اكتبها يدوي", "Speech recognition unavailable, type it"), Toast.LENGTH_LONG).show()
+        }
+    }
+
+    AlertDialog(onDismissRequest = onDismiss,
+        title = { Text(l.t("راجع المهمة قبل الحفظ", "Review before saving")) },
+        text = {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                pending.audioPath?.let { path -> item { AudioPlayButton(path, l) } }
+                assumption?.let { note ->
+                    item {
+                        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF4E0)), modifier = Modifier.fillMaxWidth()) {
+                            Text(note, Modifier.padding(12.dp), fontSize = 13.sp, color = Color(0xFF7A4A12))
+                        }
+                    }
+                }
+                item {
+                    OutlinedTextField(title, { title = it }, Modifier.fillMaxWidth(),
+                        label = { Text(l.t("عنوان المهمة", "Task title")) })
+                }
+                item {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Switch(hasTime, { hasTime = it }); Spacer(Modifier.width(8.dp))
+                        Text(l.t("ليها ميعاد وتنبيه", "Has a time and reminder"))
+                    }
+                    if (hasTime) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(dateText, { dateText = it }, Modifier.weight(1.2f),
+                                label = { Text(l.t("التاريخ yyyy-MM-dd", "Date yyyy-MM-dd")) }, singleLine = true)
+                            OutlinedTextField(timeText, { timeText = it }, Modifier.weight(1f),
+                                label = { Text(l.t("الوقت HH:mm", "Time HH:mm")) }, singleLine = true)
+                        }
+                    }
+                }
+                item {
+                    Text(l.t("الأولوية", "Priority"), fontWeight = FontWeight.Bold)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Priority.entries.forEach { p ->
+                            FilterChip(priority == p, { priority = p }, label = {
+                                Text(when (p) { Priority.LOW -> l.t("منخفضة", "Low"); Priority.NORMAL -> l.t("عادية", "Normal"); Priority.HIGH -> l.t("عالية", "High") })
+                            })
+                        }
+                    }
+                }
+                if (original.isNotBlank()) item {
+                    Text(l.t("النص الأصلي زي ما اتقال:", "Original text as spoken:"), fontWeight = FontWeight.Bold)
+                    Text(original, color = Color.Gray, fontSize = 13.sp)
+                }
+                item {
+                    OutlinedButton(onClick = { startDictation() }) {
+                        Text(l.t("🎙 املِ أو صحح بصوتك", "🎙 Dictate or correct by voice"))
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(enabled = title.isNotBlank(), onClick = {
+                val due = if (!hasTime) null else runCatching {
+                    LocalDateTime.of(LocalDate.parse(dateText.trim()), LocalTime.parse(timeText.trim()))
+                        .atZone(zone).toInstant().toEpochMilli()
+                }.getOrNull()
+                onSave(TaskItem(title = title.trim(), dueAt = due, priority = priority,
+                    originalText = original.ifBlank { null }, audioPath = pending.audioPath))
+            }) { Text(l.t("حفظ المهمة", "Save task")) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(l.t("إلغاء", "Cancel")) } })
 }
@@ -662,8 +885,8 @@ fun SettingsTab(vm: KhatwaViewModel, prefs: Prefs, l: L, onLang: (String) -> Uni
             }
         }
         item {
-            Text(l.t("خطوة v1.0.0 — لوكال 100%، بدون صلاحية إنترنت.",
-                "Khatwa v1.0.0 — 100% local, no internet permission."), color = Color.Gray, fontSize = 13.sp)
+            Text(l.t("خطوة v1.1.0 — لوكال 100%، بدون صلاحية إنترنت. شارك نص أو فويس من واتساب وهيتراجع كمهمة قبل الحفظ.",
+                "Khatwa v1.1.0 — 100% local, no internet permission. Share text or a voice note and review it as a task before saving."), color = Color.Gray, fontSize = 13.sp)
         }
     }
     pendingImport?.let { backup ->

@@ -2,4 +2,5 @@
 <resources>
     <string name="app_name">Khatwa</string>
     <string name="widget_label">Khatwa — Today</string>
+    <string name="share_task_label">Task in Khatwa</string>
 </resources>

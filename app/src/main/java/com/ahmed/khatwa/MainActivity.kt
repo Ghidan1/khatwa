@@ -17,6 +17,8 @@ import androidx.core.content.ContextCompat
 import com.ahmed.khatwa.data.KhatwaDb
 import com.ahmed.khatwa.notify.Notify
 import com.ahmed.khatwa.ui.KhatwaApp
+import com.ahmed.khatwa.ui.ShareInbox
+import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -32,7 +34,49 @@ class MainActivity : ComponentActivity() {
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 7)
         }
         CoroutineScope(Dispatchers.IO).launch { Notify.rescheduleAll(applicationContext) }
+        handleShareIntent(intent)
         setContent { KhatwaApp() }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleShareIntent(intent)
+    }
+
+    /** ACTION_SEND text/audio from WhatsApp etc. Text goes to parse+confirm;
+     *  audio is copied into app-private storage for playback + manual dictation.
+     *  There is no reliable offline file transcription on Android, so we never claim one. */
+    private fun handleShareIntent(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_SEND) return
+        val type = intent.type ?: return
+        when {
+            type.startsWith("text/") -> {
+                val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+                if (text.isNotEmpty()) ShareInbox.pendingText.value = text
+            }
+            type.startsWith("audio/") -> {
+                @Suppress("DEPRECATION")
+                val uri = intent.getParcelableExtra<android.net.Uri>(Intent.EXTRA_STREAM) ?: return
+                CoroutineScope(Dispatchers.IO).launch {
+                    runCatching {
+                        val ext = when {
+                            type.contains("ogg") -> "ogg"; type.contains("mpeg") || type.contains("mp3") -> "mp3"
+                            type.contains("mp4") || type.contains("m4a") -> "m4a"; type.contains("wav") -> "wav"
+                            type.contains("aac") -> "aac"; else -> "audio"
+                        }
+                        val dir = File(filesDir, "audio").apply { mkdirs() }
+                        val dest = File(dir, "shared_${System.currentTimeMillis()}.$ext")
+                        contentResolver.openInputStream(uri)?.use { input ->
+                            dest.outputStream().use { input.copyTo(it) }
+                        } ?: error("cannot read shared audio")
+                        ShareInbox.pendingAudioPath.value = dest.absolutePath
+                    }
+                }
+            }
+        }
+        // consume so a config change / relaunch does not re-open the same share
+        intent.action = Intent.ACTION_MAIN
     }
 }
 

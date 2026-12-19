@@ -2,4 +2,5 @@
 <resources>
     <string name="app_name">خطوة</string>
     <string name="widget_label">خطوة — مهام النهاردة</string>
+    <string name="share_task_label">مهمة في خطوة</string>
 </resources>
