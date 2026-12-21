@@ -11,8 +11,8 @@ android {
         applicationId = "com.ahmed.khatwa"
         minSdk = 29
         targetSdk = 34
-        versionCode = 3
-        versionName = "2.0.0"
+        versionCode = 4
+        versionName = "2.0.1"
     }
     signingConfigs {
         create("khatwa") {
@@ -25,7 +25,14 @@ android {
         }
     }
     buildTypes {
-        debug { if (System.getenv("KHATWA_KEYSTORE_PATH") != null) signingConfig = signingConfigs.getByName("khatwa") }
+        debug {
+            if (System.getenv("KHATWA_KEYSTORE_PATH") != null) signingConfig = signingConfigs.getByName("khatwa")
+            // Light shrunk build like Dawaya: the unshrunk 23MB multidex debug
+            // APK was rejected by ColorOS as an invalid package on the Find X5.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
         release { isMinifyEnabled = false; proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             if (System.getenv("KHATWA_KEYSTORE_PATH") != null) signingConfig = signingConfigs.getByName("khatwa") }
     }
