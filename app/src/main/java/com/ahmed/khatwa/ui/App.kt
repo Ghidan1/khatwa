@@ -11,6 +11,7 @@ import android.os.Build
 import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
@@ -208,6 +209,9 @@ fun KhatwaApp(vm: KhatwaViewModel = viewModel()) {
             val goals by vm.goals.collectAsState()
             val steps by vm.steps.collectAsState()
             var showSettings by remember { mutableStateOf(false) }
+            BackHandler(enabled = showSettings || tab != 0) {
+                if (showSettings) showSettings = false else tab = 0
+            }
             var updateRelease by remember { mutableStateOf<com.ahmed.khatwa.Update.Release?>(null) }
             var updateProgress by remember { mutableStateOf<Int?>(null) }
             val updateScope = rememberCoroutineScope()

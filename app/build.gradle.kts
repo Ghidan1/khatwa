@@ -11,8 +11,8 @@ android {
         applicationId = "com.ahmed.khatwa"
         minSdk = 29
         targetSdk = 34
-        versionCode = 4
-        versionName = "2.0.1"
+        versionCode = 5
+        versionName = "2.0.2"
     }
     signingConfigs {
         create("khatwa") {

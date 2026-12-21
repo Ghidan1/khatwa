@@ -31,7 +31,7 @@ fun compareVersions(a: String, b: String): Int {
  * No financial, account, SMS, or personal data is sent.
  */
 object Update {
-    const val CURRENT_VERSION = "2.0.1"
+    const val CURRENT_VERSION = "2.0.2"
     const val WEBPAGE_URL = "https://ghidan1.github.io/khatwa/"
     private const val API = "https://api.github.com/repos/Ghidan1/khatwa/releases/latest"
     const val DOWNLOAD_URL =
