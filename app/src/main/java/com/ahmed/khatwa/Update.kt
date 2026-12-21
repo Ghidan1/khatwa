@@ -140,7 +140,7 @@ object Update {
                 NotificationChannel(CHANNEL, "Khatwa — التحديثات", NotificationManager.IMPORTANCE_DEFAULT)
             )
         }
-        val arabic = LocaleHelper.resolveLanguage(ctx) == AppLanguage.ARABIC
+        val arabic = ctx.getSharedPreferences("khatwa_prefs", Context.MODE_PRIVATE).getString("lang", "ar") != "en"
         val open = PendingIntent.getActivity(
             ctx,
             6262,
