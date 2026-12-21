@@ -116,4 +116,5 @@ class Prefs(ctx: Context) {
     var seeded: Boolean get() = p.getBoolean("seeded", false); set(v) = p.edit().putBoolean("seeded", v).apply()
     var focusEndAt: Long get() = p.getLong("focusEnd", 0); set(v) = p.edit().putLong("focusEnd", v).apply()
     var focusTaskTitle: String get() = p.getString("focusTitle", "") ?: ""; set(v) = p.edit().putString("focusTitle", v).apply()
+    var themeId: String get() = p.getString("khatwa_theme", "khatwa") ?: "khatwa"; set(v) = p.edit().putString("khatwa_theme", v).apply()
 }

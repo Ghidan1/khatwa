@@ -13,17 +13,26 @@ import android.speech.RecognizerIntent
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
@@ -47,7 +56,7 @@ import java.time.*
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-val Green = Color(0xFF146E55)
+val Green = Color(0xFFD97706)
 
 /** Incoming ACTION_SEND payloads, consumed once by the confirmation screen. */
 object ShareInbox {
@@ -56,7 +65,21 @@ object ShareInbox {
 }
 
 data class PendingConfirm(val parsed: ParsedTask, val audioPath: String? = null)
-val GreenLight = Color(0xFFEBF8F0)
+val GreenLight = Color(0xFFFFF0D6)
+
+data class KhatwaTheme(val id: String, val ar: String, val en: String, val primary: Color, val bright: Color, val soft: Color)
+val KhatwaThemes = listOf(
+    KhatwaTheme("khatwa", "خطوة", "Khatwa", Color(0xFFD97706), Color(0xFFF59E0B), Color(0xFFFFF0D6)),
+    KhatwaTheme("ocean", "المحيطي", "Ocean", Color(0xFF0A4D7A), Color(0xFF1283C4), Color(0xFFE1F0F8)),
+    KhatwaTheme("serenity", "سكينة", "Serenity", Color(0xFF0A6E4E), Color(0xFF3ECF9B), Color(0xFFDFF0E8)),
+    KhatwaTheme("rose", "الورد والصنوبر", "Rosé Pine", Color(0xFF9D4E6B), Color(0xFFE08CAE), Color(0xFFF8E7EE)),
+    KhatwaTheme("violet", "صباح بنفسجي", "Violet Morning", Color(0xFF6D4AC8), Color(0xFFA78BFA), Color(0xFFECE6FB)),
+    KhatwaTheme("buddy", "رفيق", "Buddy", Color(0xFFC2510C), Color(0xFFF08A3C), Color(0xFFFDEBDD)),
+    KhatwaTheme("night", "ليل فلكي", "Night Sky", Color(0xFF2B3A67), Color(0xFF7C9BF5), Color(0xFFE3E9F8)),
+    KhatwaTheme("candy", "حلوى", "Candy", Color(0xFFC23B7A), Color(0xFFF27DB1), Color(0xFFFBE4EF)),
+    KhatwaTheme("breathe", "تنفّس", "Breathe", Color(0xFF12836F), Color(0xFF4CC9B0), Color(0xFFDFF5F0))
+)
+fun khatwaTheme(id: String) = KhatwaThemes.firstOrNull { it.id == id } ?: KhatwaThemes.first()
 
 class KhatwaViewModel : ViewModel() {
     private lateinit var dao: KhatwaDao
@@ -157,9 +180,11 @@ fun KhatwaApp(vm: KhatwaViewModel = viewModel()) {
     val prefs = remember { Prefs(ctx) }
     var lang by remember { mutableStateOf(prefs.lang) }
     var dark by remember { mutableStateOf(prefs.dark) }
+    var themeId by remember { mutableStateOf(prefs.themeId) }
+    val theme = khatwaTheme(themeId)
     val l = L(lang == "ar")
-    val scheme = if (dark) darkColorScheme(primary = Color(0xFF4CC79A), background = Color(0xFF101613), surface = Color(0xFF1A211D))
-        else lightColorScheme(primary = Green, background = Color(0xFFEEF2EE), surface = Color.White)
+    val scheme = if (dark) darkColorScheme(primary = theme.bright, background = Color(0xFF171310), surface = Color(0xFF241D17))
+        else lightColorScheme(primary = theme.primary, background = Color(0xFFFAF4EA), surface = Color.White)
     CompositionLocalProvider(LocalLayoutDirection provides if (l.ar) LayoutDirection.Rtl else LayoutDirection.Ltr) {
         MaterialTheme(colorScheme = scheme) {
             var tab by remember { mutableIntStateOf(0) }
@@ -182,32 +207,82 @@ fun KhatwaApp(vm: KhatwaViewModel = viewModel()) {
             val tasks by vm.tasks.collectAsState()
             val goals by vm.goals.collectAsState()
             val steps by vm.steps.collectAsState()
+            var showSettings by remember { mutableStateOf(false) }
+            var updateRelease by remember { mutableStateOf<com.ahmed.khatwa.Update.Release?>(null) }
+            var updateProgress by remember { mutableStateOf<Int?>(null) }
+            val updateScope = rememberCoroutineScope()
+            LaunchedEffect(Unit) {
+                if (com.ahmed.khatwa.Update.isAutoUpdateEnabled(ctx)) {
+                    val result = com.ahmed.khatwa.Update.check(ctx)
+                    if (result is com.ahmed.khatwa.Update.CheckResult.Available) updateRelease = result.release
+                }
+            }
             Scaffold(
                 bottomBar = {
                     NavigationBar {
-                        listOf(l.t("النهاردة", "Today"), l.t("الأهداف", "Goals"), l.t("المراجعة", "Review"), l.t("الإعدادات", "Settings"))
+                        listOf(l.t("النهاردة", "Today"), l.t("قولها", "Voice"), l.t("تركيز", "Focus"), l.t("أسبوعي", "Week"))
                             .forEachIndexed { i, label ->
-                                NavigationBarItem(selected = tab == i, onClick = { tab = i },
-                                    icon = { Text(listOf("☀", "◎", "▦", "⚙")[i]) }, label = { Text(label) })
+                                NavigationBarItem(selected = tab == i && !showSettings, onClick = { tab = i; showSettings = false },
+                                    icon = { Text(listOf("☀", "🎙", "◎", "▦")[i]) }, label = { Text(label) })
                             }
                     }
                 }
             ) { pad ->
                 Column(Modifier.padding(pad).fillMaxSize()) {
-                    Row(Modifier.fillMaxWidth().background(Green).padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(l.t("خطوة", "Khatwa"), color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-                        Spacer(Modifier.width(10.dp))
-                        Text(l.t("مهام وأهداف، خطوة بخطوة", "Tasks and goals, step by step"), color = Color(0xFFCDEBDC), fontSize = 14.sp)
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .background(Brush.horizontalGradient(listOf(theme.primary, theme.bright)))
+                            .padding(horizontal = 18.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(l.t("خطوة", "Khatwa"), color = Color.White, fontSize = 27.sp, fontWeight = FontWeight.Bold)
+                            Text(l.t("يوم هادي، خطوة بخطوة", "A calm day, step by step"), color = Color.White.copy(alpha = .88f), fontSize = 13.sp)
+                        }
+                        IconButton(onClick = { showSettings = true }) { Text("⚙", color = Color.White, fontSize = 24.sp) }
                     }
-                    when (tab) {
-                        0 -> TodayTab(vm, tasks, goals, l) { parsed, audio -> pendingConfirm = PendingConfirm(parsed, audio) }
-                        1 -> GoalsTab(vm, goals, steps, l)
-                        2 -> ReviewTab(vm, tasks, steps, prefs, l)
-                        else -> SettingsTab(vm, prefs, l,
-                            onLang = { lang = it; prefs.lang = it },
-                            onDark = { dark = it; prefs.dark = it })
+                    if (showSettings) SettingsTab(vm, prefs, l, theme,
+                        onLang = { lang = it; prefs.lang = it },
+                        onDark = { dark = it; prefs.dark = it },
+                        onTheme = { themeId = it; prefs.themeId = it },
+                        onUpdateFound = { updateRelease = it })
+                    else when (tab) {
+                        0 -> TodayTab(vm, tasks, goals, l, theme) { parsed, audio -> pendingConfirm = PendingConfirm(parsed, audio) }
+                        1 -> VoiceTab(l, theme) { parsed, audio -> pendingConfirm = PendingConfirm(parsed, audio) }
+                        2 -> FocusTab(tasks, prefs, l, theme)
+                        else -> WeekTab(vm, tasks, goals, steps, prefs, l, theme)
                     }
                 }
+            }
+            updateRelease?.let { release ->
+                AlertDialog(onDismissRequest = { if (updateProgress == null) updateRelease = null },
+                    title = { Text(l.t("في تحديث جديد لخطوة ${release.version}", "Khatwa ${release.version} is available")) },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(l.t("هيتنزل جوه التطبيق وبعدها هيفتح التثبيت. بياناتك هتفضل زي ما هي.",
+                                "It downloads inside the app, then opens the installer. Your data stays."))
+                            updateProgress?.let { pct ->
+                                LinearProgressIndicator(progress = { pct / 100f }, Modifier.fillMaxWidth())
+                                Text(l.t("بينزّل التحديث… $pct%", "Downloading update… $pct%"))
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        Button(enabled = updateProgress == null, onClick = {
+                            updateProgress = 0
+                            updateScope.launch {
+                                val ok = com.ahmed.khatwa.Update.downloadAndInstall(ctx, release) { updateProgress = it }
+                                updateProgress = null
+                                if (ok) updateRelease = null
+                                else Toast.makeText(ctx, l.t("التحميل مكملش، جرب تاني", "Download failed, try again"), Toast.LENGTH_LONG).show()
+                            }
+                        }) { Text(l.t("نزّل وثبّت", "Download and install")) }
+                    },
+                    dismissButton = {
+                        TextButton(enabled = updateProgress == null, onClick = { updateRelease = null }) {
+                            Text(l.t("بعدين", "Later"))
+                        }
+                    })
             }
             pendingConfirm?.let { pending ->
                 ConfirmParsedDialog(pending, l,
@@ -235,7 +310,7 @@ fun fmtDue(millis: Long?, l: L): String {
 }
 
 @Composable
-fun TodayTab(vm: KhatwaViewModel, tasks: List<TaskItem>, goals: List<GoalItem>, l: L, onConfirm: (ParsedTask, String?) -> Unit) {
+fun TodayTab(vm: KhatwaViewModel, tasks: List<TaskItem>, goals: List<GoalItem>, l: L, theme: KhatwaTheme, onConfirm: (ParsedTask, String?) -> Unit) {
     val ctx = LocalContext.current
     var showAdd by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<TaskItem?>(null) }
@@ -301,26 +376,25 @@ fun TodayTab(vm: KhatwaViewModel, tasks: List<TaskItem>, goals: List<GoalItem>, 
 
     LazyColumn(Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
-            Card(colors = CardDefaults.cardColors(containerColor = GreenLight), modifier = Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Button(onClick = { startVoice() }, colors = ButtonDefaults.buttonColors(containerColor = Green)) {
-                        Text(l.t("🎙  قول المهمة بصوتك", "🎙  Say the task"), fontSize = 17.sp)
-                    }
-                    Text(l.t("«فكرني بكرة 9 أكلم المدير» — هتتراجع قبل الحفظ",
-                        "\"tomorrow 9 call manager\" — reviewed before saving"), fontSize = 13.sp)
-                    Spacer(Modifier.height(8.dp))
-                    if (recorder == null) {
-                        OutlinedButton(onClick = {
-                            if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
-                                startRecording() else micPermission.launch(Manifest.permission.RECORD_AUDIO)
-                        }) { Text(l.t("● سجل فويس واحفظه مع المهمة", "● Record a voice note with the task")) }
-                    } else {
-                        Button(onClick = { stopRecording() }, colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB3261E))) {
-                            Text(l.t("■ وقف التسجيل وراجع المهمة", "■ Stop and review the task"))
-                        }
-                    }
-                    Text(l.t("أو شارك فويس نوت أو نص من واتساب لخطوة وهيتحول لمهمة بعد مراجعتك.",
-                        "Or share a voice note or text from WhatsApp into Khatwa and review it as a task."), fontSize = 12.sp, color = Color.Gray)
+            val totalToday = todayTasks.size + doneToday.size
+            Card(colors = CardDefaults.cardColors(containerColor = theme.soft), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        if (totalToday == 0) l.t("يومك فاضي وهادي", "Your day is clear and calm")
+                        else l.t("خلصت ${doneToday.size} من $totalToday النهاردة", "Done ${doneToday.size} of $totalToday today"),
+                        fontWeight = FontWeight.Bold, fontSize = 19.sp, color = theme.primary)
+                    LinearProgressIndicator(
+                        progress = { if (totalToday == 0) 0f else doneToday.size.toFloat() / totalToday },
+                        Modifier.fillMaxWidth().height(10.dp).clip(RoundedCornerShape(999.dp)),
+                        color = theme.primary, trackColor = Color.White.copy(alpha = .65f))
+                    Text(l.t("خطوة واحدة كمان وتقفل اليوم", "One more step and the day is yours"), color = Color.Gray, fontSize = 13.sp)
+                }
+            }
+        }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                listOf(l.t("طلبات البيت", "Groceries"), l.t("تحضير الشغل", "Work prep"), l.t("مكالمة مهمة", "Important call")).forEach { tpl ->
+                    AssistChip(onClick = { quick = tpl }, label = { Text(tpl) })
                 }
             }
         }
@@ -367,7 +441,14 @@ fun TodayTab(vm: KhatwaViewModel, tasks: List<TaskItem>, goals: List<GoalItem>, 
 fun TaskRow(task: TaskItem, goals: List<GoalItem>, l: L, onToggle: () -> Unit, onDelete: () -> Unit, onSnooze: () -> Unit, onEdit: () -> Unit) {
     Card(Modifier.fillMaxWidth().clickable { onEdit() }) {
         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Checkbox(checked = task.done, onCheckedChange = { onToggle() })
+            Box(
+                Modifier.size(34.dp).clip(CircleShape)
+                    .background(if (task.done) Color(0xFF16A34A) else Color.Transparent)
+                    .border(2.5.dp, if (task.done) Color(0xFF16A34A) else MaterialTheme.colorScheme.primary, CircleShape)
+                    .clickable { onToggle() },
+                contentAlignment = Alignment.Center
+            ) { if (task.done) Text("✓", color = Color.White, fontWeight = FontWeight.Bold) }
+            Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text(task.title, fontWeight = FontWeight.Bold,
                     color = if (task.done) Color.Gray else MaterialTheme.colorScheme.onSurface)
@@ -657,6 +738,211 @@ fun ConfirmParsedDialog(pending: PendingConfirm, l: L, onDismiss: () -> Unit, on
 }
 
 @Composable
+fun VoiceTab(l: L, theme: KhatwaTheme, onConfirm: (ParsedTask, String?) -> Unit) {
+    val ctx = LocalContext.current
+    val voiceLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        if (res.resultCode == Activity.RESULT_OK) {
+            val spoken = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+            if (!spoken.isNullOrBlank()) onConfirm(parseSpokenTask(spoken), null)
+        }
+    }
+    fun startVoice() {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (l.ar) "ar-EG" else "en-US")
+            putExtra(RecognizerIntent.EXTRA_PROMPT, l.t("قول المهمة… مثال: فكرني بكرة بعد الفجر أكلم المدير", "Say the task… e.g. tomorrow at Fajr call manager"))
+        }
+        try { voiceLauncher.launch(intent) } catch (e: Exception) {
+            Toast.makeText(ctx, l.t("التعرف على الصوت مش متاح على الجهاز ده، اكتبها من شاشة النهاردة", "Speech recognition unavailable, type it on Today"), Toast.LENGTH_LONG).show()
+        }
+    }
+    var recorder by remember { mutableStateOf<MediaRecorder?>(null) }
+    var recordingPath by remember { mutableStateOf<String?>(null) }
+    fun stopRecording() {
+        val rec = recorder ?: return
+        val path = recordingPath
+        runCatching { rec.stop() }
+        runCatching { rec.release() }
+        recorder = null; recordingPath = null
+        if (path != null && File(path).length() > 0) {
+            onConfirm(ParsedTask(title = "", dueAt = null,
+                assumption = "سجلت صوتك واتحفظ. اسمعه واملِ أو اكتب المهمة وميعادها قبل الحفظ.",
+                needsConfirmation = true), path)
+        } else Toast.makeText(ctx, l.t("التسجيل طلع فاضي، جرب تاني", "Recording was empty, try again"), Toast.LENGTH_SHORT).show()
+    }
+    fun startRecording() {
+        runCatching {
+            val dir = File(ctx.filesDir, "audio").apply { mkdirs() }
+            val file = File(dir, "rec_${System.currentTimeMillis()}.m4a")
+            val rec = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(ctx) else @Suppress("DEPRECATION") MediaRecorder()
+            rec.setAudioSource(MediaRecorder.AudioSource.MIC)
+            rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            rec.setOutputFile(file.absolutePath)
+            rec.prepare(); rec.start()
+            recorder = rec; recordingPath = file.absolutePath
+        }.onFailure {
+            Toast.makeText(ctx, l.t("مش قادر أبدأ التسجيل على الجهاز ده", "Cannot start recording on this device"), Toast.LENGTH_LONG).show()
+        }
+    }
+    val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) startRecording()
+        else Toast.makeText(ctx, l.t("لازم إذن الميكروفون للتسجيل", "Microphone permission is needed to record"), Toast.LENGTH_LONG).show()
+    }
+    DisposableEffect(Unit) { onDispose { runCatching { recorder?.release() } } }
+
+    Column(
+        Modifier.fillMaxSize().padding(20.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        Spacer(Modifier.height(18.dp))
+        Box(
+            Modifier.size(168.dp).clip(CircleShape)
+                .background(Brush.radialGradient(listOf(theme.bright, theme.primary)))
+                .clickable { startVoice() },
+            contentAlignment = Alignment.Center
+        ) { Text("🎙", fontSize = 64.sp) }
+        Text(l.t("قولها بصوتك", "Say it out loud"), fontWeight = FontWeight.Bold, fontSize = 26.sp, color = theme.primary)
+        Text(
+            l.t("«فكرني بكرة بعد الفجر أكلم المدير»\nهفهم المهمة والميعاد، وتراجع قبل الحفظ.",
+                "\"Remind me tomorrow at Fajr to call the manager\"\nI understand the task and time, you review before saving."),
+            color = Color.Gray, fontSize = 15.sp
+        )
+        if (recorder == null) {
+            OutlinedButton(onClick = {
+                if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+                    startRecording() else micPermission.launch(Manifest.permission.RECORD_AUDIO)
+            }) { Text(l.t("● سجل فويس واحفظه مع المهمة", "● Record a voice note with the task")) }
+        } else {
+            Button(onClick = { stopRecording() }, colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB3261E))) {
+                Text(l.t("■ وقف التسجيل وراجع المهمة", "■ Stop and review the task"))
+            }
+        }
+        Card(colors = CardDefaults.cardColors(containerColor = theme.soft), modifier = Modifier.fillMaxWidth()) {
+            Text(
+                l.t("أو شارك نص أو فويس نوت من واتساب لخطوة، وهيتحول لمهمة بعد مراجعتك. مفيش حفظ صامت أبدًا.",
+                    "Or share text or a voice note from WhatsApp into Khatwa; it becomes a task only after your review. Never saved silently."),
+                Modifier.padding(14.dp), fontSize = 13.sp, color = Color.Gray
+            )
+        }
+    }
+}
+
+@Composable
+fun FocusTab(tasks: List<TaskItem>, prefs: Prefs, l: L, theme: KhatwaTheme) {
+    val ctx = LocalContext.current
+    var focusTitle by remember { mutableStateOf(prefs.focusTaskTitle) }
+    var remaining by remember { mutableLongStateOf(0L) }
+    var running by remember { mutableStateOf(prefs.focusEndAt > System.currentTimeMillis()) }
+    LaunchedEffect(running) {
+        while (running) {
+            remaining = (prefs.focusEndAt - System.currentTimeMillis()).coerceAtLeast(0)
+            if (remaining == 0L) { running = false; break }
+            delay(500)
+        }
+    }
+    val totalMs = prefs.focusMinutes * 60_000L
+    val fraction = if (running && totalMs > 0) remaining.toFloat() / totalMs else 1f
+    Column(
+        Modifier.fillMaxSize().padding(20.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        Card(colors = CardDefaults.cardColors(containerColor = theme.soft), modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(l.t("مهمة التركيز", "Focus task"), color = Color.Gray, fontSize = 13.sp)
+                OutlinedTextField(focusTitle, { focusTitle = it }, Modifier.fillMaxWidth(),
+                    label = { Text(l.t("المهمة الحالية", "Current task")) }, singleLine = true)
+                val next = tasks.firstOrNull { !it.done }
+                if (next != null && focusTitle.isBlank()) {
+                    TextButton(onClick = { focusTitle = next.title }) {
+                        Text(l.t("استخدم مهمة النهاردة: ${next.title}", "Use today's task: ${next.title}"))
+                    }
+                }
+            }
+        }
+        Box(Modifier.size(270.dp), contentAlignment = Alignment.Center) {
+            Canvas(Modifier.fillMaxSize()) {
+                val stroke = 20.dp.toPx()
+                drawArc(color = theme.soft, startAngle = -90f, sweepAngle = 360f, useCenter = false,
+                    topLeft = Offset(stroke / 2, stroke / 2),
+                    size = Size(size.width - stroke, size.height - stroke),
+                    style = Stroke(width = stroke, cap = StrokeCap.Round))
+                drawArc(color = theme.primary, startAngle = -90f, sweepAngle = 360f * fraction, useCenter = false,
+                    topLeft = Offset(stroke / 2, stroke / 2),
+                    size = Size(size.width - stroke, size.height - stroke),
+                    style = Stroke(width = stroke, cap = StrokeCap.Round))
+            }
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                val showMs = if (running) remaining else totalMs
+                Text(
+                    String.format(Locale.US, "%02d:%02d", showMs / 60000, (showMs / 1000) % 60),
+                    fontSize = 54.sp, fontWeight = FontWeight.Bold, color = theme.primary
+                )
+                Text(
+                    if (running) l.t("متبقي من ${prefs.focusMinutes} دقيقة", "left of ${prefs.focusMinutes} minutes")
+                    else l.t("جلسة واحدة لمهمة واحدة", "One session, one task"),
+                    color = Color.Gray, fontSize = 14.sp
+                )
+            }
+        }
+        if (running) {
+            OutlinedButton(onClick = { prefs.focusEndAt = 0; running = false }) {
+                Text(l.t("إيقاف الجلسة", "Stop session"))
+            }
+        } else {
+            Button(onClick = {
+                prefs.focusTaskTitle = focusTitle
+                prefs.focusEndAt = System.currentTimeMillis() + totalMs
+                Notify.scheduleFocusEnd(ctx, prefs.focusEndAt)
+                running = true
+            }, colors = ButtonDefaults.buttonColors(containerColor = theme.primary)) {
+                Text(l.t("ابدأ ${prefs.focusMinutes} دقيقة تركيز", "Start ${prefs.focusMinutes} min focus"), fontSize = 17.sp)
+            }
+        }
+        Text(l.t("من غير إشعارات مزعجة أثناء الجلسة", "No noisy notifications during the session"), color = Color.Gray, fontSize = 13.sp)
+    }
+}
+
+@Composable
+fun WeekTab(vm: KhatwaViewModel, tasks: List<TaskItem>, goals: List<GoalItem>, steps: List<StepItem>, prefs: Prefs, l: L, theme: KhatwaTheme) {
+    val review = remember(tasks) { weekReview(tasks) }
+    val completions = remember(tasks, steps) { tasks.mapNotNull { it.doneAt } + steps.mapNotNull { it.doneAt } }
+    val streak = remember(completions) { streakDays(completions, LocalDate.now()) }
+    Column(Modifier.fillMaxSize()) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = theme.soft),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)
+        ) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(l.t("أسبوعك لحد دلوقتي", "Your week so far"), color = Color.Gray, fontSize = 13.sp)
+                Text(
+                    l.t("خلصت ${review.done} من ${review.total} مهمة (${review.percent}%)",
+                        "Finished ${review.done} of ${review.total} tasks (${review.percent}%)"),
+                    fontWeight = FontWeight.Bold, fontSize = 20.sp, color = theme.primary
+                )
+                LinearProgressIndicator(
+                    progress = { review.percent / 100f },
+                    Modifier.fillMaxWidth().height(10.dp).clip(RoundedCornerShape(999.dp)),
+                    color = theme.primary, trackColor = Color.White.copy(alpha = .65f)
+                )
+                Text(l.t("سلسلة إنجاز $streak يوم، كمل خطوة صغيرة كل يوم",
+                    "$streak-day streak, keep one small step a day"), fontSize = 14.sp)
+                review.mostSnoozed?.let { t ->
+                    Text(
+                        l.t("«${t.title}» اتأجلت ${t.snoozeCount} مرة. صغّرها لعشر دقايق أو قسمها خطوتين.",
+                            "\"${t.title}\" snoozed ${t.snoozeCount} times. Shrink it to ten minutes or split it."),
+                        color = Color(0xFFB45A1B), fontSize = 13.sp
+                    )
+                }
+            }
+        }
+        GoalsTab(vm, goals, steps, l)
+    }
+}
+
+@Composable
 fun GoalsTab(vm: KhatwaViewModel, goals: List<GoalItem>, steps: List<StepItem>, l: L) {
     var newGoal by remember { mutableStateOf("") }
     val ctx = LocalContext.current
@@ -781,7 +1067,9 @@ fun ReviewTab(vm: KhatwaViewModel, tasks: List<TaskItem>, steps: List<StepItem>,
 }
 
 @Composable
-fun SettingsTab(vm: KhatwaViewModel, prefs: Prefs, l: L, onLang: (String) -> Unit, onDark: (Boolean) -> Unit) {
+fun SettingsTab(vm: KhatwaViewModel, prefs: Prefs, l: L, theme: KhatwaTheme,
+                onLang: (String) -> Unit, onDark: (Boolean) -> Unit, onTheme: (String) -> Unit,
+                onUpdateFound: (com.ahmed.khatwa.Update.Release) -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var lead by remember { mutableStateOf(prefs.leadMinutes.toString()) }
@@ -806,7 +1094,59 @@ fun SettingsTab(vm: KhatwaViewModel, prefs: Prefs, l: L, onLang: (String) -> Uni
         }
     }
 
+    var showThemes by remember { mutableStateOf(false) }
+    var autoUpdate by remember { mutableStateOf(com.ahmed.khatwa.Update.isAutoUpdateEnabled(ctx)) }
+    var updateMsg by remember { mutableStateOf("") }
     LazyColumn(Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        item {
+            Card(Modifier.fillMaxWidth().clickable { showThemes = true }) {
+                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("🎨", fontSize = 22.sp); Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(l.t("السمة", "Theme"), fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                        Text(if (l.ar) theme.ar else theme.en, color = Color.Gray, fontSize = 13.sp)
+                    }
+                    Row {
+                        listOf(theme.primary, theme.bright, theme.soft).forEach { c ->
+                            Box(Modifier.size(24.dp).clip(CircleShape).background(c).border(1.dp, Color.White, CircleShape))
+                            Spacer(Modifier.width((-8).dp))
+                        }
+                    }
+                    Spacer(Modifier.width(14.dp)); Text("›", fontSize = 24.sp, color = Color.Gray)
+                }
+            }
+        }
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Switch(autoUpdate, { autoUpdate = it; com.ahmed.khatwa.Update.setAutoUpdateEnabled(ctx, it) })
+                Spacer(Modifier.width(8.dp))
+                Column {
+                    Text(l.t("التحديث التلقائي", "Auto-update"), fontWeight = FontWeight.Bold)
+                    Text(l.t("الإنترنت لفحص وتنزيل التحديث بس، بياناتك على موبايلك",
+                        "Internet only to check and download updates; your data stays on your phone"),
+                        color = Color.Gray, fontSize = 12.sp)
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = {
+                    ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(com.ahmed.khatwa.Update.WEBPAGE_URL)))
+                }) { Text(l.t("🌐 صفحة التطبيق", "🌐 App page")) }
+                OutlinedButton(onClick = {
+                    updateMsg = l.t("بفحص التحديث…", "Checking…")
+                    scope.launch {
+                        when (val r = com.ahmed.khatwa.Update.check(ctx)) {
+                            is com.ahmed.khatwa.Update.CheckResult.Available -> { updateMsg = ""; onUpdateFound(r.release) }
+                            is com.ahmed.khatwa.Update.CheckResult.UpToDate ->
+                                updateMsg = l.t("انت على أحدث نسخة ✓", "You are on the latest version ✓")
+                            is com.ahmed.khatwa.Update.CheckResult.Failed ->
+                                updateMsg = l.t("الفحص مكملش، جرب تاني", "Check failed, try again")
+                        }
+                    }
+                }) { Text(l.t("🔄 تحقق من تحديث", "🔄 Check update")) }
+            }
+            if (updateMsg.isNotBlank()) Text(updateMsg, color = Color.Gray, fontSize = 13.sp)
+        }
         item {
             Text(l.t("اللغة والمظهر", "Language and theme"), fontWeight = FontWeight.Bold, fontSize = 17.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -862,8 +1202,8 @@ fun SettingsTab(vm: KhatwaViewModel, prefs: Prefs, l: L, onLang: (String) -> Uni
         }
         item {
             Text(l.t("النسخ الاحتياطي", "Backup"), fontWeight = FontWeight.Bold, fontSize = 17.sp)
-            Text(l.t("كل بياناتك على موبايلك بس، من غير إنترنت ولا حسابات. صدّر ملف JSON واحد واحتفظ بيه.",
-                "All data stays on your phone, no internet or accounts. Export one JSON file and keep it safe."),
+            Text(l.t("كل بياناتك على موبايلك بس، من غير حسابات. صدّر ملف JSON واحد واحتفظ بيه.",
+                "All data stays on your phone, no accounts. Export one JSON file and keep it safe."),
                 color = Color.Gray, fontSize = 13.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = { createDoc.launch("khatwa-backup.json") }) { Text(l.t("تصدير وحفظ", "Export")) }
@@ -885,9 +1225,41 @@ fun SettingsTab(vm: KhatwaViewModel, prefs: Prefs, l: L, onLang: (String) -> Uni
             }
         }
         item {
-            Text(l.t("خطوة v1.1.0 — لوكال 100%، بدون صلاحية إنترنت. شارك نص أو فويس من واتساب وهيتراجع كمهمة قبل الحفظ.",
-                "Khatwa v1.1.0 — 100% local, no internet permission. Share text or a voice note and review it as a task before saving."), color = Color.Gray, fontSize = 13.sp)
+            Text(l.t("خطوة v2.0.0 — بياناتك على موبايلك، والإنترنت للتحديث بس. شارك نص أو فويس من واتساب وهيتراجع كمهمة قبل الحفظ.",
+                "Khatwa v2.0.0 — your data stays on your phone, internet only for updates. Share text or a voice note and review it as a task before saving."), color = Color.Gray, fontSize = 13.sp)
         }
+    }
+
+    if (showThemes) {
+        AlertDialog(onDismissRequest = { showThemes = false },
+            title = { Text(l.t("اختار السمة", "Choose a theme")) },
+            text = {
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(KhatwaThemes, key = { it.id }) { t ->
+                        Row(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+                                .background(if (t.id == theme.id) t.soft else Color.Transparent)
+                                .clickable { onTheme(t.id); showThemes = false }
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row {
+                                listOf(t.primary, t.bright, t.soft).forEach { c ->
+                                    Box(Modifier.size(26.dp).clip(CircleShape).background(c).border(1.dp, Color.White, CircleShape))
+                                    Spacer(Modifier.width((-8).dp))
+                                }
+                            }
+                            Spacer(Modifier.width(18.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(if (l.ar) t.ar else t.en, fontWeight = FontWeight.Bold)
+                                Text(if (l.ar) t.en else t.ar, color = Color.Gray, fontSize = 12.sp)
+                            }
+                            if (t.id == theme.id) Text("✓", color = t.primary, fontWeight = FontWeight.Bold, fontSize = 20.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showThemes = false }) { Text(l.t("تمام", "Done")) } })
     }
     pendingImport?.let { backup ->
         AlertDialog(onDismissRequest = { pendingImport = null },

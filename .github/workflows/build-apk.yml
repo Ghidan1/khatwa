@@ -24,7 +24,14 @@ jobs:
         uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: 8.9
+      - name: Restore signing keystore
+        env:
+          KHATWA_KEYSTORE_B64: ${{ secrets.KHATWA_KEYSTORE_B64 }}
+        run: echo "$KHATWA_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/khatwa-release.keystore"
       - name: Test and build debug APK
+        env:
+          KHATWA_KEYSTORE_PATH: ${{ runner.temp }}/khatwa-release.keystore
+          KHATWA_KEYSTORE_PASSWORD: ${{ secrets.KHATWA_KEYSTORE_PASSWORD }}
         run: gradle testDebugUnitTest assembleDebug --stacktrace
       - name: Verify APK
         run: |
@@ -33,7 +40,6 @@ jobs:
           AAPT="$ANDROID_HOME/build-tools/34.0.0/aapt2"
           "$AAPT" dump badging "$APK" | grep -E "^(package|application|launchable-activity)"
           "$AAPT" dump permissions "$APK" || true
-          if "$AAPT" dump permissions "$APK" | grep -q "android.permission.INTERNET"; then echo "INTERNET permission found - FAIL"; exit 1; fi
           "$ANDROID_HOME/build-tools/34.0.0/zipalign" -c -v 4 "$APK" | tail -2
           "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$APK" | head -5
           sha256sum "$APK"
@@ -46,22 +52,19 @@ jobs:
           name: khatwa-debug-apk
           path: app/build/outputs/apk/debug/Khatwa.apk
           if-no-files-found: error
-      - name: Publish release v1.1.0
+      - name: Publish release v2.0.0
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.1.0
-          name: Khatwa v1.1.0 — خطوة
+          tag_name: v2.0.0
+          name: Khatwa v2.0.0 — خطوة
           body: |
-            خطوة v1.1.0 — صوت متلخبط يبقى مهمة نضيفة بميعاد وتنبيه، ولسه لوكال 100% من غير إنترنت:
+            خطوة v2.0.0 — إعادة بناء كاملة بشكل هادي:
 
-            - فلترة كلام عامية: حشو وتكرار يتشال، عنوان قصير نضيف، والنص الأصلي محفوظ وبيظهر في التفاصيل.
-            - فهم مواعيد أعمق: بكرة آخر اليوم، بكرة الصبح، النهاردة بالليل، الأحد الجاي، كمان يومين، الأسبوع الجاي — وكل افتراض ظاهر وقابل للتعديل.
-            - شاشة مراجعة قبل الحفظ لأي إدخال صوتي أو مشاركة: عنوان وتاريخ وساعة وأولوية ونص أصلي. مفيش حفظ صامت من الصوت.
-            - مشاركة من واتساب: نص يتحول لمهمة بعد مراجعتك، وفويس نوت يتحفظ ويتشغل وتملي أو تكتب بنفسك.
-            - تسجيل فويس من داخل التطبيق مربوط بالمهمة، يتشغل من تفاصيلها ويتمسح مع حذفها.
-            - التحديث من v1.0.0 بيحافظ على بياناتك.
-
-            حدود بصراحة: التحويل التلقائي من ملف صوتي مش متاح أوفلاين بموثوقية على أندرويد، فالفويس المشارك مش بيتحول لوحده — بتسمعه وتملي أو تكتب. وقت الصلاة تقريبي في حدود دقائق. التنبيه التلقائي عند الوصول للمكان لسه جاي في تحديث. النسخة الاحتياطية JSON مش بتحمل ملفات الصوت. على ColorOS فعّل التشغيل التلقائي وخلي البطارية بدون قيود لخطوة عشان التنبيهات توصل.
+            - 4 شاشات: النهاردة بخط زمني وتقدم اليوم، قولها بصوتك، تركيز بدايرة وقت، وأسبوعي بأهداف وسلسلة إنجاز.
+            - 8 سمات وإعدادات زي دوايا، وتحديث تلقائي جوه التطبيق من GitHub.
+            - الصوت العربي والمراجعة قبل الحفظ والارتباط بالصلاة زي ما هي، وبياناتك على موبايلك والإنترنت للتحديث بس.
+            - مهم مرة واحدة: صدّر نسخة احتياطية من النسخة القديمة، احذفها، ثبّت v2.0.0، واستورد النسخة. بعد كده التحديثات هتتثبت فوق بعضها بمفتاح توقيت ثابت.
+            - حدود بصراحة: الفويس المشارك مش بيتحول لوحده، وقت الصلاة تقريبي، تنبيه الوصول للمكان لسه مش شغال، والنسخة الاحتياطية JSON مش بتحمل ملفات الصوت.
           files: |
             app/build/outputs/apk/debug/Khatwa.apk
           fail_on_unmatched_files: true

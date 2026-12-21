@@ -11,10 +11,24 @@ android {
         applicationId = "com.ahmed.khatwa"
         minSdk = 29
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "2.0.0"
     }
-    buildTypes { release { isMinifyEnabled = false; proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro") } }
+    signingConfigs {
+        create("khatwa") {
+            val ksPath = System.getenv("KHATWA_KEYSTORE_PATH")
+            val ksPass = System.getenv("KHATWA_KEYSTORE_PASSWORD")
+            if (!ksPath.isNullOrBlank() && !ksPass.isNullOrBlank()) {
+                storeFile = file(ksPath); storePassword = ksPass
+                keyAlias = "khatwa"; keyPassword = ksPass
+            }
+        }
+    }
+    buildTypes {
+        debug { if (System.getenv("KHATWA_KEYSTORE_PATH") != null) signingConfig = signingConfigs.getByName("khatwa") }
+        release { isMinifyEnabled = false; proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            if (System.getenv("KHATWA_KEYSTORE_PATH") != null) signingConfig = signingConfigs.getByName("khatwa") }
+    }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
