@@ -37,11 +37,14 @@ jobs:
           "$ANDROID_HOME/build-tools/34.0.0/zipalign" -c -v 4 "$APK" | tail -2
           "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$APK" | head -5
           sha256sum "$APK"
+      - name: Name APK after the app
+        run: cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/Khatwa.apk
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: khatwa-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/debug/Khatwa.apk
           if-no-files-found: error
       - name: Publish release v1.1.0
         uses: softprops/action-gh-release@v2
@@ -60,5 +63,5 @@ jobs:
 
             حدود بصراحة: التحويل التلقائي من ملف صوتي مش متاح أوفلاين بموثوقية على أندرويد، فالفويس المشارك مش بيتحول لوحده — بتسمعه وتملي أو تكتب. وقت الصلاة تقريبي في حدود دقائق. التنبيه التلقائي عند الوصول للمكان لسه جاي في تحديث. النسخة الاحتياطية JSON مش بتحمل ملفات الصوت. على ColorOS فعّل التشغيل التلقائي وخلي البطارية بدون قيود لخطوة عشان التنبيهات توصل.
           files: |
-            app/build/outputs/apk/debug/app-debug.apk
+            app/build/outputs/apk/debug/Khatwa.apk
           fail_on_unmatched_files: true
