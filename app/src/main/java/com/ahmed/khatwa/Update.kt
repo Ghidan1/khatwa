@@ -5,6 +5,8 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.FileProvider
@@ -31,13 +33,13 @@ fun compareVersions(a: String, b: String): Int {
  * No financial, account, SMS, or personal data is sent.
  */
 object Update {
-    const val CURRENT_VERSION = "2.0.2"
+    const val CURRENT_VERSION = "2.1.0"
     const val WEBPAGE_URL = "https://ghidan1.github.io/khatwa/"
     private const val API = "https://api.github.com/repos/Ghidan1/khatwa/releases/latest"
     const val DOWNLOAD_URL =
         "https://github.com/Ghidan1/khatwa/releases/latest/download/Khatwa.apk"
     private const val CHANNEL = "khatwa_updates"
-    private const val PREFS = "expense_tracker_prefs"
+    private const val PREFS = "khatwa_prefs"
 
     data class Release(val version: String, val notes: String, val downloadUrl: String = DOWNLOAD_URL)
 
@@ -46,6 +48,8 @@ object Update {
         object UpToDate : CheckResult()
         object Failed : CheckResult()
     }
+
+    enum class InstallResult { STARTED, NEEDS_PERMISSION, FAILED }
 
     fun isAutoUpdateEnabled(ctx: Context): Boolean =
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("auto_update", true)
@@ -57,12 +61,15 @@ object Update {
 
     suspend fun check(ctx: Context): CheckResult {
         val release = withContext(Dispatchers.IO) {
-            runCatching {
-                val conn = URL(API).openConnection() as HttpURLConnection
-                conn.connectTimeout = 8000
-                conn.readTimeout = 8000
-                conn.setRequestProperty("Accept", "application/vnd.github+json")
-                val text = conn.inputStream.bufferedReader().readText()
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(API).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                }
+                if (conn.responseCode !in 200..299) return@withContext null
+                val text = conn.inputStream.bufferedReader().use { it.readText() }
                 val json = JSONObject(text)
                 var apkUrl = DOWNLOAD_URL
                 val assets = json.optJSONArray("assets")
@@ -80,7 +87,11 @@ object Update {
                     json.optString("body"),
                     apkUrl
                 )
-            }.getOrNull()
+            } catch (_: Exception) {
+                null
+            } finally {
+                conn?.disconnect()
+            }
         } ?: return CheckResult.Failed
 
         if (release.version.isBlank() || compareVersions(release.version, CURRENT_VERSION) <= 0) {
@@ -99,38 +110,66 @@ object Update {
         ctx: Context,
         release: Release,
         onProgress: (Int) -> Unit
-    ): Boolean {
-        val file = withContext(Dispatchers.IO) {
+    ): InstallResult {
+        if (!ctx.packageManager.canRequestPackageInstalls()) {
             runCatching {
+                ctx.startActivity(
+                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${ctx.packageName}"))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+            return InstallResult.NEEDS_PERMISSION
+        }
+
+        val file = withContext(Dispatchers.IO) {
+            var conn: HttpURLConnection? = null
+            try {
                 val dir = File(ctx.cacheDir, "updates").apply { mkdirs() }
                 val out = File(dir, "Khatwa.apk")
-                val conn = URL(release.downloadUrl).openConnection() as HttpURLConnection
-                conn.connectTimeout = 15000
-                conn.readTimeout = 30000
-                conn.instanceFollowRedirects = true
+                conn = (URL(release.downloadUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 15000
+                    readTimeout = 30000
+                    instanceFollowRedirects = true
+                }
+                if (conn.responseCode !in 200..299) return@withContext null
                 val total = conn.contentLengthLong
                 conn.inputStream.use { input ->
                     out.outputStream().use { output ->
                         val buffer = ByteArray(64 * 1024)
                         var done = 0L
                         var read: Int
+                        var lastPct = -1
                         while (input.read(buffer).also { read = it } > 0) {
                             output.write(buffer, 0, read)
                             done += read
-                            if (total > 0) onProgress((done * 100 / total).toInt().coerceIn(0, 100))
+                            if (total > 0) {
+                                val pct = (done * 100 / total).toInt().coerceIn(0, 100)
+                                if (pct != lastPct) {
+                                    lastPct = pct
+                                    withContext(Dispatchers.Main) { onProgress(pct) }
+                                }
+                            }
                         }
                     }
                 }
                 out
-            }.getOrNull()
-        } ?: return false
+            } catch (_: Exception) {
+                null
+            } finally {
+                conn?.disconnect()
+            }
+        } ?: return InstallResult.FAILED
 
         val uri = FileProvider.getUriForFile(ctx, "com.ahmed.khatwa.files", file)
         val install = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        return runCatching { ctx.startActivity(install); true }.getOrDefault(false)
+        return if (runCatching { ctx.startActivity(install); true }.getOrDefault(false)) {
+            InstallResult.STARTED
+        } else {
+            InstallResult.FAILED
+        }
     }
 
     private fun notify(ctx: Context, release: Release) {
@@ -140,7 +179,7 @@ object Update {
                 NotificationChannel(CHANNEL, "Khatwa — التحديثات", NotificationManager.IMPORTANCE_DEFAULT)
             )
         }
-        val arabic = ctx.getSharedPreferences("khatwa_prefs", Context.MODE_PRIVATE).getString("lang", "ar") != "en"
+        val arabic = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("lang", "ar") != "en"
         val open = PendingIntent.getActivity(
             ctx,
             6262,
@@ -149,7 +188,7 @@ object Update {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val notification = NotificationCompat.Builder(ctx, CHANNEL)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_khatwa)
             .setContentTitle(if (arabic) "في تحديث جديد لـKhatwa 🎉" else "Khatwa update available 🎉")
             .setContentText(
                 if (arabic) "النسخة ${release.version} جاهزة، افتح Khatwa وحمّلها"

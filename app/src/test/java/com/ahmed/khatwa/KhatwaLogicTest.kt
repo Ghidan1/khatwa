@@ -181,4 +181,24 @@ class KhatwaLogicTest {
         assertNull(p.dueAt)
         assertEquals("أكلم واحد من الفريق", p.title)
     }
+
+    @Test fun prayerTimesHandlesExtremeCoordsAndTomorrow() {
+        val (f, m) = prayerTimes(LocalDate.of(2026, 12, 19), 90.0, 200.0, zone)
+        assertNotNull(f); assertNotNull(m)
+        val tomorrowFajr = nextPrayerTomorrow(PrayerAnchor.FAJR, now, 30.0131, 31.2089, zone)!!
+        val dt = java.time.Instant.ofEpochMilli(tomorrowFajr).atZone(zone).toLocalDate()
+        assertEquals(LocalDate.of(2026, 12, 20), dt)
+    }
+
+    @Test fun importJsonRejectsBadVersionAndBlankGoalOrStep() {
+        assertThrows(IllegalArgumentException::class.java) {
+            importJson("""{"app":"khatwa","version":99,"tasks":[],"goals":[],"steps":[]}""")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            importJson("""{"app":"khatwa","version":2,"tasks":[],"goals":[{"id":1,"title":"  "}],"steps":[]}""")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            importJson("""{"app":"khatwa","version":2,"tasks":[],"goals":[],"steps":[{"id":1,"goalId":1,"title":""}]}""")
+        }
+    }
 }

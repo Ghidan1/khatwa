@@ -78,6 +78,7 @@ interface KhatwaDao {
     @Update suspend fun updateTask(t: TaskEntity)
     @Query("DELETE FROM tasks WHERE id = :id") suspend fun deleteTask(id: Long)
     @Query("DELETE FROM goals WHERE id = :id") suspend fun deleteGoal(id: Long)
+    @Query("UPDATE tasks SET goalId = NULL WHERE goalId = :goalId") suspend fun unlinkTasksFromGoal(goalId: Long)
     @Query("DELETE FROM steps WHERE goalId = :goalId") suspend fun deleteStepsOfGoal(goalId: Long)
     @Query("DELETE FROM steps WHERE id = :id") suspend fun deleteStep(id: Long)
     @Query("DELETE FROM tasks") suspend fun clearTasks()
@@ -104,7 +105,7 @@ abstract class KhatwaDb : RoomDatabase() {
     }
 }
 
-/** Small settings in SharedPreferences (language, theme, reminder lead, coordinates, focus minutes). */
+/** Small settings in SharedPreferences (language, theme, reminder lead, coordinates, focus minutes, places). */
 class Prefs(ctx: Context) {
     private val p = ctx.getSharedPreferences("khatwa_prefs", Context.MODE_PRIVATE)
     var lang: String get() = p.getString("lang", "ar") ?: "ar"; set(v) = p.edit().putString("lang", v).apply()
@@ -117,4 +118,32 @@ class Prefs(ctx: Context) {
     var focusEndAt: Long get() = p.getLong("focusEnd", 0); set(v) = p.edit().putLong("focusEnd", v).apply()
     var focusTaskTitle: String get() = p.getString("focusTitle", "") ?: ""; set(v) = p.edit().putString("focusTitle", v).apply()
     var themeId: String get() = p.getString("khatwa_theme", "khatwa") ?: "khatwa"; set(v) = p.edit().putString("khatwa_theme", v).apply()
+
+    // Home / Work saved coordinates for arrival geofences (on-device only)
+    var homeLat: Double?
+        get() = if (p.contains("home_lat")) p.getFloat("home_lat", 0f).toDouble() else null
+        set(v) = p.edit().apply { if (v == null) remove("home_lat") else putFloat("home_lat", v.toFloat()) }.apply()
+    var homeLon: Double?
+        get() = if (p.contains("home_lon")) p.getFloat("home_lon", 0f).toDouble() else null
+        set(v) = p.edit().apply { if (v == null) remove("home_lon") else putFloat("home_lon", v.toFloat()) }.apply()
+    var workLat: Double?
+        get() = if (p.contains("work_lat")) p.getFloat("work_lat", 0f).toDouble() else null
+        set(v) = p.edit().apply { if (v == null) remove("work_lat") else putFloat("work_lat", v.toFloat()) }.apply()
+    var workLon: Double?
+        get() = if (p.contains("work_lon")) p.getFloat("work_lon", 0f).toDouble() else null
+        set(v) = p.edit().apply { if (v == null) remove("work_lon") else putFloat("work_lon", v.toFloat()) }.apply()
+
+    fun hasHome(): Boolean = homeLat != null && homeLon != null
+    fun hasWork(): Boolean = workLat != null && workLon != null
+
+    // Per-task deduplication / cooldown / prayer-snooze override
+    fun lastNotifiedFire(taskId: Long): Long = p.getLong("notified_fire_$taskId", 0L)
+    fun setLastNotifiedFire(taskId: Long, fireAt: Long) = p.edit().putLong("notified_fire_$taskId", fireAt).apply()
+
+    fun prayerSnoozeUntil(taskId: Long): Long = p.getLong("prayer_snooze_$taskId", 0L)
+    fun setPrayerSnoozeUntil(taskId: Long, millis: Long) =
+        p.edit().apply { if (millis <= 0L) remove("prayer_snooze_$taskId") else putLong("prayer_snooze_$taskId", millis) }.apply()
+
+    fun lastPlaceNotifiedAt(taskId: Long): Long = p.getLong("place_notified_$taskId", 0L)
+    fun setLastPlaceNotifiedAt(taskId: Long, millis: Long) = p.edit().putLong("place_notified_$taskId", millis).apply()
 }

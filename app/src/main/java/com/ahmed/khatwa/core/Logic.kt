@@ -309,6 +309,8 @@ fun snoozeToTomorrow(task: TaskItem, now: LocalDateTime = LocalDateTime.now(), z
  * Result is approximate within a few minutes; the UI says so.
  */
 fun prayerTimes(date: LocalDate, lat: Double, lon: Double, zone: ZoneId): Pair<LocalTime, LocalTime> {
+    val safeLat = if (lat.isFinite()) lat.coerceIn(-89.9, 89.9) else 30.0131
+    val safeLon = if (lon.isFinite()) lon.coerceIn(-180.0, 180.0) else 31.2089
     val tzHours = zone.rules.getOffset(date.atTime(12, 0)).totalSeconds / 3600.0
     val jd = date.toEpochDay() + 2440587.5 + 0.5 // julian day at noon-ish
     val d = jd - 2451545.0
@@ -319,15 +321,18 @@ fun prayerTimes(date: LocalDate, lat: Double, lon: Double, zone: ZoneId): Pair<L
     val decl = kotlin.math.asin(sin(e) * sin(l))
     val raHours = ((Math.toDegrees(kotlin.math.atan2(cos(e) * sin(l), cos(l))) / 15.0) + 24) % 24
     val eqT = q / 15.0 - raHours
-    val noon = 12.0 + tzHours - lon / 15.0 - eqT
+    val noon = 12.0 + tzHours - safeLon / 15.0 - eqT
     fun hourAngle(angleDeg: Double): Double {
-        val latR = Math.toRadians(lat)
-        val cosH = (sin(Math.toRadians(-angleDeg)) - sin(latR) * sin(decl)) / (cos(latR) * cos(decl))
+        val latR = Math.toRadians(safeLat)
+        val denom = cos(latR) * cos(decl)
+        if (denom == 0.0) return 6.0
+        val cosH = (sin(Math.toRadians(-angleDeg)) - sin(latR) * sin(decl)) / denom
         return Math.toDegrees(acos(cosH.coerceIn(-1.0, 1.0))) / 15.0
     }
     fun toTime(hours: Double): LocalTime {
+        if (!hours.isFinite()) return LocalTime.of(5, 0)
         val h = ((hours % 24) + 24) % 24
-        val totalMin = Math.round(h * 60).toInt() % (24 * 60)
+        val totalMin = Math.round(h * 60).toInt().mod(24 * 60)
         return LocalTime.of(totalMin / 60, totalMin % 60)
     }
     val fajr = toTime(noon - hourAngle(19.5))
@@ -346,6 +351,15 @@ fun nextPrayerFire(anchor: PrayerAnchor, now: LocalDateTime, lat: Double, lon: D
         if (dt.isAfter(now)) return dt.atZone(zone).toInstant().toEpochMilli()
     }
     return null
+}
+
+/** Next prayer fire strictly on a future day (used when completing or auto-advancing a repeating prayer task). */
+fun nextPrayerTomorrow(anchor: PrayerAnchor, now: LocalDateTime, lat: Double, lon: Double, zone: ZoneId): Long? {
+    if (anchor == PrayerAnchor.NONE) return null
+    val tomorrow = now.toLocalDate().plusDays(1)
+    val (fajr, maghrib) = prayerTimes(tomorrow, lat, lon, zone)
+    val t = if (anchor == PrayerAnchor.FAJR) fajr else maghrib
+    return LocalDateTime.of(tomorrow, t).atZone(zone).toInstant().toEpochMilli()
 }
 
 // ---------- Progress, streak, weekly review ----------
@@ -380,9 +394,11 @@ fun weekReview(tasks: List<TaskItem>, now: Long = System.currentTimeMillis()): W
 
 // ---------- JSON backup ----------
 
+const val BACKUP_VERSION = 2
+
 fun exportJson(tasks: List<TaskItem>, goals: List<GoalItem>, steps: List<StepItem>): String {
     val root = JSONObject()
-    root.put("app", "khatwa"); root.put("version", 2)
+    root.put("app", "khatwa"); root.put("version", BACKUP_VERSION)
     root.put("exportedAt", System.currentTimeMillis())
     root.put("tasks", JSONArray().apply { tasks.forEach { t ->
         put(JSONObject().apply {
@@ -414,12 +430,14 @@ data class Backup(val tasks: List<TaskItem>, val goals: List<GoalItem>, val step
 fun importJson(text: String): Backup {
     val root = try { JSONObject(text) } catch (e: Exception) { throw IllegalArgumentException("not json") }
     if (root.optString("app") != "khatwa") throw IllegalArgumentException("not khatwa backup")
+    val version = root.optInt("version", 1)
+    if (version < 1 || version > BACKUP_VERSION) throw IllegalArgumentException("unsupported backup version: $version")
     val tasksArr = root.optJSONArray("tasks") ?: throw IllegalArgumentException("no tasks")
     val goalsArr = root.optJSONArray("goals") ?: JSONArray()
     val stepsArr = root.optJSONArray("steps") ?: JSONArray()
     fun JSONObject.optLongOrNull(k: String): Long? = if (isNull(k)) null else optLong(k).takeIf { has(k) }
     val tasks = (0 until tasksArr.length()).map { i ->
-        val o = tasksArr.getJSONObject(i)
+        val o = tasksArr.optJSONObject(i) ?: throw IllegalArgumentException("invalid task entry")
         val title = o.optString("title").trim()
         if (title.isEmpty()) throw IllegalArgumentException("task without title")
         TaskItem(
@@ -427,8 +445,8 @@ fun importJson(text: String): Backup {
             priority = runCatching { Priority.valueOf(o.optString("priority")) }.getOrDefault(Priority.NORMAL),
             goalId = o.optLongOrNull("goalId"),
             repeat = runCatching { RepeatType.valueOf(o.optString("repeat")) }.getOrDefault(RepeatType.NONE),
-            repeatDaysMask = o.optInt("repeatDaysMask"), repeatEveryDays = o.optInt("repeatEveryDays", 1),
-            paused = o.optBoolean("paused"), snoozeCount = o.optInt("snoozeCount"),
+            repeatDaysMask = o.optInt("repeatDaysMask"), repeatEveryDays = o.optInt("repeatEveryDays", 1).coerceAtLeast(1),
+            paused = o.optBoolean("paused"), snoozeCount = o.optInt("snoozeCount").coerceAtLeast(0),
             done = o.optBoolean("done"), doneAt = o.optLongOrNull("doneAt"),
             prayerAnchor = runCatching { PrayerAnchor.valueOf(o.optString("prayerAnchor")) }.getOrDefault(PrayerAnchor.NONE),
             placeTag = runCatching { PlaceTag.valueOf(o.optString("placeTag")) }.getOrDefault(PlaceTag.NONE),
@@ -438,12 +456,16 @@ fun importJson(text: String): Backup {
         )
     }
     val goals = (0 until goalsArr.length()).map { i ->
-        val o = goalsArr.getJSONObject(i)
-        GoalItem(o.optLong("id"), o.optString("title"), o.optLong("createdAt", System.currentTimeMillis()))
+        val o = goalsArr.optJSONObject(i) ?: throw IllegalArgumentException("invalid goal entry")
+        val title = o.optString("title").trim()
+        if (title.isEmpty()) throw IllegalArgumentException("goal without title")
+        GoalItem(o.optLong("id"), title, o.optLong("createdAt", System.currentTimeMillis()))
     }
     val steps = (0 until stepsArr.length()).map { i ->
-        val o = stepsArr.getJSONObject(i)
-        StepItem(o.optLong("id"), o.optLong("goalId"), o.optString("title"), o.optBoolean("done"), o.optLongOrNull("doneAt"), o.optInt("sortOrder"))
+        val o = stepsArr.optJSONObject(i) ?: throw IllegalArgumentException("invalid step entry")
+        val title = o.optString("title").trim()
+        if (title.isEmpty()) throw IllegalArgumentException("step without title")
+        StepItem(o.optLong("id"), o.optLong("goalId"), title, o.optBoolean("done"), o.optLongOrNull("doneAt"), o.optInt("sortOrder"))
     }
     return Backup(tasks, goals, steps)
 }

@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.widget.RemoteViews
@@ -14,6 +15,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
+import com.ahmed.khatwa.core.PrayerAnchor
 import com.ahmed.khatwa.data.KhatwaDb
 import com.ahmed.khatwa.notify.Notify
 import com.ahmed.khatwa.ui.KhatwaApp
@@ -56,10 +59,14 @@ class MainActivity : ComponentActivity() {
                 if (text.isNotEmpty()) ShareInbox.pendingText.value = text
             }
             type.startsWith("audio/") -> {
-                @Suppress("DEPRECATION")
-                val uri = intent.getParcelableExtra<android.net.Uri>(Intent.EXTRA_STREAM) ?: return
+                val uri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                if (uri == null) {
+                    ShareInbox.pendingError.value = true
+                    intent.action = Intent.ACTION_MAIN
+                    return
+                }
                 CoroutineScope(Dispatchers.IO).launch {
-                    runCatching {
+                    val result = runCatching {
                         val ext = when {
                             type.contains("ogg") -> "ogg"; type.contains("mpeg") || type.contains("mp3") -> "mp3"
                             type.contains("mp4") || type.contains("m4a") -> "m4a"; type.contains("wav") -> "wav"
@@ -67,10 +74,22 @@ class MainActivity : ComponentActivity() {
                         }
                         val dir = File(filesDir, "audio").apply { mkdirs() }
                         val dest = File(dir, "shared_${System.currentTimeMillis()}.$ext")
-                        contentResolver.openInputStream(uri)?.use { input ->
+                        val copied = contentResolver.openInputStream(uri)?.use { input ->
                             dest.outputStream().use { input.copyTo(it) }
                         } ?: error("cannot read shared audio")
-                        ShareInbox.pendingAudioPath.value = dest.absolutePath
+                        if (copied <= 0L) {
+                            runCatching { dest.delete() }
+                            error("empty shared audio")
+                        }
+                        dest.absolutePath
+                    }
+                    result.onSuccess { newPath ->
+                        ShareInbox.pendingAudioPath.value?.let { old ->
+                            if (old != newPath) runCatching { File(old).delete() }
+                        }
+                        ShareInbox.pendingAudioPath.value = newPath
+                    }.onFailure {
+                        ShareInbox.pendingError.value = true
                     }
                 }
             }
@@ -86,10 +105,9 @@ class KhatwaWidget : AppWidgetProvider() {
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val zone = ZoneId.systemDefault()
-                val start = LocalDate.now().atStartOfDay(zone).toInstant().toEpochMilli()
-                val end = start + 24L * 3600 * 1000
+                val endToday = LocalDate.now().plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
                 val tasks = KhatwaDb.get(context).dao().allTasks().map { it.toItem() }
-                    .filter { !it.done && (it.dueAt == null || it.dueAt in start until end || (it.dueAt ?: Long.MAX_VALUE) < start) }
+                    .filter { !it.done && (it.dueAt == null || it.dueAt < endToday || it.prayerAnchor != PrayerAnchor.NONE) }
                     .sortedBy { it.dueAt ?: Long.MAX_VALUE }
                 val body = if (tasks.isEmpty()) "لا مهام متبقية النهاردة ✓"
                     else "${tasks.size} مهمة متبقية:\n" + tasks.take(4).joinToString("\n") { "• ${it.title}" }
